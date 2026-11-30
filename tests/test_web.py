@@ -23,6 +23,7 @@ from sim.fake_ma import (
     mixed_speakers,
 )
 from speaker_sync.calibration.profiles import ProfileStore
+from speaker_sync.calibration.reference import calibrate_to_reference
 from speaker_sync.calibration.session import SessionConfig, calibrate
 from speaker_sync.dsp.signals import build_test_signal, to_wav_bytes
 from speaker_sync.ma.backend import PlayerInfo
@@ -32,6 +33,7 @@ from speaker_sync.web.app import (
     TOKEN_COOKIE,
     AppState,
     create_app,
+    describe_reference,
     keep_trying,
     serve,
 )
@@ -808,3 +810,59 @@ async def test_the_listening_test_starts_over_the_socket(state):
 
     assert message["type"] == "listening"
     assert state.backend.played_urls == ["http://speaker-sync:8080/listen.wav"]
+
+
+# -------------------------------------------------------- reference speaker
+
+
+async def test_calibrating_to_a_reference_needs_one_chosen(state):
+    client = await client_for(create_app(state))
+    try:
+        socket = await client.ws_connect("/ws")
+        await socket.send_json({"type": "calibrate_reference"})
+        message = await socket.receive_json(timeout=5)
+        await socket.close()
+    finally:
+        await client.close()
+
+    assert message["type"] == "error"
+    assert state.backend.writes == []
+
+
+async def test_a_reference_run_is_described_for_the_page(state):
+    server = state.backend
+    report = await calibrate_to_reference(
+        server, SimulatedRecorder(server), reference_id="bt", sleep=server.clock.sleep
+    )
+
+    described = describe_reference(report)
+
+    assert described["converged"] is True
+    assert described["reference_name"] == "Спальня (Bluetooth)"
+    assert described["worst_after_ms"] <= 1.0
+    assert len(described["history_ms"]) == described["passes"] == 2
+    reference = next(p for p in described["players"] if p["is_reference"])
+    assert reference["player_id"] == "bt"
+    assert reference["start_adjust_ms"] == reference["final_adjust_ms"] == 0
+
+
+async def test_a_reference_run_can_be_saved_as_a_position(state, tmp_path):
+    server = state.backend
+    with_store(state, tmp_path)
+    state.last_report = await calibrate_to_reference(
+        server, SimulatedRecorder(server), reference_id="bt", sleep=server.clock.sleep
+    )
+
+    client = await client_for(create_app(state))
+    try:
+        created = await client.post("/api/profiles", json={"name": "кресло"})
+        for speaker in list(server.speakers):
+            await server.set_sync_adjust(speaker.player_id, 0)
+        applied = await (await client.post("/api/profiles/кресло/apply")).json()
+    finally:
+        await client.close()
+
+    assert created.status == 201
+    assert not applied["problems"]
+    arrivals = [s.total_latency_ms for s in server.speakers]
+    assert max(arrivals) - min(arrivals) <= 1.5

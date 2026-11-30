@@ -53,6 +53,14 @@ class VirtualSpeaker:
     """How this speaker interprets ``sync_adjust``; ``-1`` models an inverted
     server convention, which the validation step must detect."""
 
+    adjust_scale: float = 1.0
+    """How far the arrival moves per millisecond of ``sync_adjust``.
+
+    ``1`` is what every calibration model assumes. A player that applies its
+    delay through a resampler or a buffer counted in frames rather than
+    milliseconds does not quite do that, and a one-shot correction then lands
+    off by the difference; only measuring again and adjusting again removes it."""
+
     glitches: tuple[tuple[int, float], ...] = ()
     """``(chirp_index, extra_ms)`` — a one-off timing hiccup on that chirp.
 
@@ -99,7 +107,11 @@ class VirtualSpeaker:
     @property
     def total_latency_ms(self) -> float:
         """Ground truth: when this speaker's sound reaches the microphone."""
-        return self.hardware_latency_ms + self.acoustic_ms + self.sign * self.sync_adjust_ms
+        return (
+            self.hardware_latency_ms
+            + self.acoustic_ms
+            + self.sign * self.adjust_scale * self.sync_adjust_ms
+        )
 
     def with_adjust(self, sync_adjust_ms: int) -> "VirtualSpeaker":
         return replace(self, sync_adjust_ms=sync_adjust_ms)

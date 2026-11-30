@@ -163,6 +163,11 @@
     font-variant-numeric: tabular-nums;
   }
   .setting .sub { margin: 0; flex: 1 1 100%; }
+  .setting select {
+    font: inherit; max-width: 100%; flex: 1 1 160px;
+    color: var(--ink); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px;
+  }
 
   /* The manual on/off switch, under each speaker's verdict. */
   .toggle {
@@ -228,12 +233,18 @@
       <input id="chirps" type="number" min="3" max="40" step="1" inputmode="numeric">
       <span class="sub" id="chirps-note">&nbsp;</span>
     </div>
+    <div class="setting">
+      <label for="reference" data-i18n="reference_label"></label>
+      <select id="reference"></select>
+    </div>
 
     <div style="margin-top:14px">
-      <button id="run" data-i18n="run"></button>
+      <button id="run-reference" data-i18n="run_reference"></button>
+      <button id="run" class="secondary" data-i18n="run"></button>
       <button id="check" class="secondary" data-i18n="check"></button>
       <button id="listen" class="secondary" data-i18n="listen"></button>
     </div>
+    <p class="note" data-i18n="run_reference_note"></p>
     <p class="note" data-i18n="run_note"></p>
     <p class="note" data-i18n="check_note"></p>
     <p class="note" data-i18n="listen_note"></p>
@@ -250,12 +261,12 @@
   </div>
 
   <div class="card hidden" id="result">
-    <h2 data-i18n="result"></h2>
+    <h2 id="result-title" data-i18n="result"></h2>
     <div>
       <span class="headline" id="before">—</span>
       <span class="arrow">→</span>
       <span class="headline" id="after">—</span>
-      <span class="sub" style="margin:0" data-i18n="ms_spread"></span>
+      <span class="sub" style="margin:0" id="spread-label" data-i18n="ms_spread"></span>
     </div>
     <table id="corrections" style="margin-top:14px"></table>
     <div id="notes"></div>

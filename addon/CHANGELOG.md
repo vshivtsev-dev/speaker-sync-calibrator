@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+- **Calibrate to the reference**: pick one speaker as the reference; it is never touched, and every other speaker is measured against it, its delay moved by the difference, and measured again — until all are within 1 ms (up to five passes). Catches a speaker whose delay setting does not move it exactly as far as written, or runs the other way, which a single correction misses.
+- The result shows each speaker's offset from the reference before and after, and how the worst offset shrank pass by pass. It can be saved as a position like any other.
+
 ## 0.1.9
 - Speaker list fits a phone screen: each speaker is a block, the name no longer squeezed into a narrow column.
 - A group is no longer reported as missing its delay setting, and has no on/off switch (it is never measured anyway).

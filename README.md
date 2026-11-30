@@ -73,6 +73,27 @@ rather than asserted — and that pass ends with every speaker playing at once,
 checked against the sum of the solo rounds, so the alignment is confirmed the
 way you will actually hear it.
 
+### Calibrating to a reference speaker
+
+The other way to run it, and the one closest to setting delays by ear with a
+metronome: choose one speaker as the **reference**. Its delay is never
+touched. Every other speaker is measured against it, its delay is moved by
+the difference, and the group is measured again — over and over until each
+speaker is within 1 ms of the reference, for at most five passes.
+
+The single-shot calibration computes every correction from a model — a write
+of N ms moves the arrival by exactly N ms — and verifies it once. A player
+that applies its delay at a different scale, through a buffer counted in
+frames, or the other way round lands off by the difference, and the
+verification can only report it. The loop measures what each write actually
+did, learns that speaker's own response, and corrects again. A speaker that
+does not move at all is named instead of written to again and again.
+
+Pick the slowest speaker as the reference, so the others only need delaying.
+On an advance-only setting (Sendspin's `static_delay_ms`) pick the fastest.
+The report says which speaker could not reach the reference if the choice
+does not fit.
+
 Why speakers are measured one at a time rather than all together on different
 tones, and what the research says about the test signal, is in
 [docs/methodology.md](docs/methodology.md).
@@ -322,7 +343,7 @@ repository's archive at the ref named by `SPEAKER_SYNC_REF` in
 
 ## Status
 
-Complete and covered by 121 tests that need no hardware: Music Assistant sits
+Complete and covered by 242 tests that need no hardware: Music Assistant sits
 behind a narrow port, and a simulated room renders audio the detector
 genuinely has to measure.
 

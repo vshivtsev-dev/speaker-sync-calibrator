@@ -34,6 +34,7 @@ from aiohttp import WSMsgType, web
 
 from speaker_sync import i18n
 from speaker_sync.calibration.profiles import Profile, ProfileStore, apply_profile
+from speaker_sync.calibration.reference import ReferenceReport, calibrate_to_reference
 from speaker_sync.calibration.session import (
     AlignmentCheck,
     CalibrationReport,
@@ -212,7 +213,7 @@ class AppState:
     sign: int = 1
     sign_checked: bool = False
     busy: bool = False
-    last_report: CalibrationReport | None = None
+    last_report: CalibrationReport | ReferenceReport | None = None
     """Kept so a position can be named and saved *after* its result is on
     screen, rather than having to be named before the run starts."""
 
@@ -629,7 +630,12 @@ def create_app(state: AppState) -> web.Application:
                 content_type="text/plain",
             )
 
-        profile = store().save(Profile.from_report(name, state.last_report))
+        report = state.last_report
+        profile = store().save(
+            Profile.from_reference(name, report)
+            if isinstance(report, ReferenceReport)
+            else Profile.from_report(name, report)
+        )
         return web.json_response({"profile": _describe_profile(profile)}, status=201)
 
     async def profiles_apply(request: web.Request) -> web.Response:
@@ -726,13 +732,22 @@ async def _websocket_handler(request: web.Request) -> web.WebSocketResponse:
             kind = payload.get("type")
             if kind == "recording_done":
                 recorder.complete(payload.get("sample_rate", 48000))
-            elif kind in {"calibrate", "probe_sign", "check", "listen"}:
+            elif kind in {"calibrate", "calibrate_reference", "probe_sign", "check", "listen"}:
                 if running is not None and not running.done():
                     outbox.put_nowait({"type": "error", "message": _busy_message()})
                 else:
                     if isinstance(payload.get("chirps_per_round"), int):
                         state.set_chirps_per_round(payload["chirps_per_round"])
-                    running = asyncio.create_task(_run_job(kind, state, recorder, outbox))
+                    reference = payload.get("reference_id")
+                    running = asyncio.create_task(
+                        _run_job(
+                            kind,
+                            state,
+                            recorder,
+                            outbox,
+                            reference_id=reference if isinstance(reference, str) else None,
+                        )
+                    )
     finally:
         pump_task.cancel()
         if running is not None and not running.done():
@@ -748,6 +763,8 @@ async def _run_job(
     state: AppState,
     recorder: BrowserRecorder,
     outbox: "asyncio.Queue[dict]",
+    *,
+    reference_id: str | None = None,
 ) -> None:
     if state.busy:
         outbox.put_nowait({"type": "error", "message": _busy_message()})
@@ -791,6 +808,29 @@ async def _run_job(
                     "observed_ms": round(check.observed_ms, 1),
                 }
             )
+            return
+
+        if kind == "calibrate_reference":
+            if not reference_id:
+                raise ValueError(
+                    say(
+                        en="choose the reference speaker first",
+                        ru="сначала выберите опорную колонку",
+                    )
+                )
+            aligned = await calibrate_to_reference(
+                speakers,
+                recorder,
+                reference_id=reference_id,
+                config=state.session_config,
+                signal_url=state.signal_url,
+                sign=state.sign,
+                progress=lambda event: progress({"type": "progress", **event}),
+            )
+            state.last_report = aligned
+            if aligned.observed_sign is not None:
+                state.remember_sign(aligned.observed_sign, checked=True)
+            outbox.put_nowait({"type": "reference_report", **describe_reference(aligned)})
             return
 
         report = await calibrate(
@@ -876,6 +916,46 @@ def describe(report: CalibrationReport) -> dict:
                 "spread_ms": round(c.spread_ms, 2),
             }
             for c in report.solution.corrections
+        ],
+    }
+
+
+def describe_reference(report: ReferenceReport) -> dict:
+    """Flatten a reference run into something the UI can render directly."""
+    together = report.together
+    return {
+        "reference_id": report.reference_id,
+        "reference_name": report.reference_name,
+        "tolerance_ms": report.tolerance_ms,
+        "converged": report.converged,
+        "improved": report.improved,
+        "passes": len(report.steps),
+        "worst_before_ms": round(report.worst_before_ms, 1),
+        "worst_after_ms": round(report.worst_after_ms, 1),
+        "history_ms": [round(step.worst_ms, 1) for step in report.steps],
+        "problems": list(report.problems),
+        "together": (
+            None
+            if together is None or not together.heard_ms
+            else {
+                "spread_ms": round(together.spread_ms, 2),
+                "solo_spread_ms": round(together.solo_spread_ms, 2),
+                "confirmed": together.confirmed,
+            }
+        ),
+        "players": [
+            {
+                "player_id": s.player_id,
+                "name": s.name,
+                "is_reference": s.player_id == report.reference_id,
+                "start_adjust_ms": s.start_adjust_ms,
+                "final_adjust_ms": s.final_adjust_ms,
+                "first_offset_ms": None if s.first_offset_ms is None else round(s.first_offset_ms, 1),
+                "final_offset_ms": None if s.final_offset_ms is None else round(s.final_offset_ms, 2),
+                "limited": s.limited,
+                "unresponsive": s.unresponsive,
+            }
+            for s in report.speakers
         ],
     }
 
