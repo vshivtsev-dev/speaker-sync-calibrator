@@ -58,6 +58,12 @@ from speaker_sync.ma.backend import SelectedSpeakers, SpeakerBackend
 STATIC_DIR = Path(__file__).parent / "static"
 
 
+MIN_PERIOD_SECONDS = 1.0
+MAX_PERIOD_SECONDS = 5.0
+"""Beat lengths the track route will render: the solo calibration's 1.3 s and
+the reference calibration's slower metronome, with room either side."""
+
+
 @lru_cache(maxsize=8)
 def track_wav(
     chirps: int,
@@ -244,6 +250,7 @@ class AppState:
         return (
             f"{self.audio_base_url}/signal.wav"
             f"?chirps={signal.chirp_count}&rate={signal.sample_rate}"
+            f"&period={signal.period_seconds:g}"
         )
 
     @property
@@ -579,10 +586,17 @@ def create_app(state: AppState) -> web.Application:
         if rate not in SUPPORTED_TRACK_RATES:
             raise web.HTTPBadRequest(reason="unsupported rate")
 
+        try:
+            period = float(request.query.get("period", str(cfg.period_seconds)))
+        except ValueError:
+            raise web.HTTPBadRequest(reason="period must be a number") from None
+        if not MIN_PERIOD_SECONDS <= period <= MAX_PERIOD_SECONDS:
+            raise web.HTTPBadRequest(reason="period out of range")
+
         return web.Response(
             body=track_wav(
                 chirps,
-                cfg.period_seconds,
+                period,
                 cfg.chirp_seconds,
                 cfg.f_start,
                 cfg.f_end,
@@ -927,27 +941,17 @@ def describe(report: CalibrationReport) -> dict:
 
 def describe_reference(report: ReferenceReport) -> dict:
     """Flatten a reference run into something the UI can render directly."""
-    together = report.together
     return {
         "reference_id": report.reference_id,
         "reference_name": report.reference_name,
         "tolerance_ms": report.tolerance_ms,
         "converged": report.converged,
         "improved": report.improved,
-        "passes": len(report.steps),
         "worst_before_ms": round(report.worst_before_ms, 1),
         "worst_after_ms": round(report.worst_after_ms, 1),
-        "history_ms": [round(step.worst_ms, 1) for step in report.steps],
+        "history_ms": [round(value, 1) for value in report.history_ms],
+        "together_clicks": report.together_clicks,
         "problems": list(report.problems),
-        "together": (
-            None
-            if together is None or not together.heard_ms
-            else {
-                "spread_ms": round(together.spread_ms, 2),
-                "solo_spread_ms": round(together.solo_spread_ms, 2),
-                "confirmed": together.confirmed,
-            }
-        ),
         "players": [
             {
                 "player_id": s.player_id,

@@ -1,98 +1,294 @@
-"""Calibrating against one speaker chosen as the reference, in a closed loop.
+"""Calibrating against a reference speaker the way it is done by ear.
 
-The one-shot calibration measures, computes every correction from a model of
-what a delay write does, writes once and verifies. That model is "a write of
-N ms moves the arrival by exactly N ms, in the direction the convention says".
-When a player does not behave like that — its delay is applied with a
-different scale, a write makes it resync onto a slightly different buffer
-position, the direction is not what was assumed — the verification pass shows
-the error but nothing removes it.
+Play a metronome on the reference and one other speaker *at the same time*,
+listen for the two clicks of every beat, and move the other speaker's delay
+until they fuse into one. That is the procedure here, with the microphone as
+the ear: no solo rounds, no time base shared across rounds, nothing but the
+gap between two clicks heard in the same instant.
 
-This is the procedure a person follows by ear with a metronome, done with the
-microphone: one speaker is the reference and is never touched, every other
-speaker is measured *against it*, its delay is moved by the offset, and the
-group is measured again. The loop repeats until each speaker lands within
-tolerance of the reference, or runs out of passes.
+The gap alone does not say which click is whose, nor which way to turn the
+knob. Both come from turning it: each step records the pair twice, with the
+speaker's delay set ``2 × NUDGE_MS`` apart. Only one assignment of the two
+clicks moves the right way by roughly the right amount, and that one gives
+the speaker's offset from the reference *and* how far its arrival really moves
+per millisecond written — so a setting that is not one-to-one, or runs the
+other way, is measured rather than assumed. The delay is then set where the
+clicks coincide, and the next step checks it the same way, until the offset
+is within tolerance.
 
-Every reading is a difference against the reference taken in the same
-unbroken recording, so whatever the phone adds on its way in — input latency,
-buffering, the start-up of the recording — is common to both and cancels.
+With more than two speakers the others are muted while a pair is worked on,
+so there are only ever two clicks to tell apart. A last beat-run with every
+speaker playing checks that they all land as one click.
 
-What the loop learns per speaker is the *gain* of its delay setting: how far
-the arrival actually moved for the milliseconds that were written. A player
-that turns out to run the other way gets its direction flipped on the next
-step instead of the whole run being redone, and a player that did not move at
-all is named rather than written to again and again.
+The beat is slow on purpose: 2.5 s between clicks lets a speaker be up to
+±1.2 s off the reference (a Bluetooth bridge can be 700 ms behind) without the
+click of one beat being mistaken for the next one's.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+import numpy as np
 
 from speaker_sync.calibration.session import (
-    MeasurementPass,
     ProgressCallback,
     Recorder,
     SessionConfig,
     Sleeper,
-    _check_the_rounds_isolated,
     _report,
-    measure_once,
+    _resolve_url,
+    confirm_group,
+    confirm_mute,
 )
 from speaker_sync.calibration.solver import SYNC_ADJUST_LIMIT_MS
-from speaker_sync.calibration.together import TogetherCheck
+from speaker_sync.dsp.detect import (
+    DEFAULT_MIN_PSR_DB,
+    _parabolic_peak,
+    correlation_envelope,
+    detection_threshold,
+    estimate_noise_floor,
+)
+from speaker_sync.dsp.signals import TestSignal
 from speaker_sync.i18n import say
 from speaker_sync.ma.backend import PlayerInfo, SpeakerBackend
 
+BEAT_SECONDS = 2.5
+"""Time between clicks. Offsets up to half of it are unambiguous."""
+
+BEATS = 6
+"""Clicks per recording, of which the first ``GUARD_BEATS`` are not used:
+they cover the stream starting and a speaker reloading after a delay write."""
+
+GUARD_BEATS = 2
+
+NUDGE_MS = 100
+"""Half the distance between the two delay settings of a step.
+
+Large enough that the speaker's own reflections (tens of milliseconds) stay
+clear of the reference's click when the two are otherwise aligned."""
+
+CLICK_GAP_MS = 25.0
+"""Envelope peaks closer than this belong to one click: a sound and its
+reflections. Two speakers closer than this are heard as one click."""
+
+CLICK_RATIO = 0.25
+"""A click this much weaker than the loudest one in the beat still counts."""
+
+ONSET_RATIO = 0.5
+"""Within a click, its first peak this close to its loudest is the direct
+sound — the same first-arrival rule the solo detector uses."""
+
 DEFAULT_TOLERANCE_MS = 1.0
-"""Within this of the reference a speaker is left alone.
-
-Two copies of a sound closer than about a millisecond fuse completely (the
-precedence effect), and the setting itself only takes whole milliseconds, so
-asking for less would chase rounding.
-"""
-
-DEFAULT_MAX_PASSES = 5
-"""Measurements in one run, the first included: up to four correction steps.
-
-With an exact 1:1 setting the second pass already confirms; the rest is
-room for a setting that does not do what it is told the first time.
-"""
-
-MIN_GAIN_EVIDENCE_MS = 3.0
-"""Smallest write worth learning a speaker's gain from.
-
-Readings scatter by a few hundredths of a millisecond, plus up to half a
-millisecond of rounding in the setting itself; below a few milliseconds the
-ratio would be mostly that.
-"""
-
-IGNORED_GAIN = 0.25
-"""A speaker that moved less than this fraction of what was written did not
-take the write."""
+DEFAULT_MAX_STEPS = 4
 
 GAIN_LIMITS = (0.5, 2.0)
-"""How far a learned gain may stray from 1 before it is not trusted.
+"""How far the arrival may move per millisecond written and still be believed."""
 
-A gain outside this is more likely a glitch in one of the two passes than a
-property of the player, and acting on it would overshoot."""
+SETTLE_SECONDS = 1.0
+"""Pause after a delay write, before the next recording starts."""
+
+
+# ----------------------------------------------------------------- listening
 
 
 @dataclass(frozen=True)
-class ReferenceStep:
-    """One measurement of the loop and the delays that were in force for it."""
+class Click:
+    position_ms: float
+    """Onset within the beat window."""
 
-    pass_: MeasurementPass
-    offsets_ms: dict[str, float]
-    """Each speaker's arrival minus the reference's; positive is late."""
+    height: float
 
-    adjust_ms: dict[str, int]
 
-    @property
-    def worst_ms(self) -> float:
-        return max((abs(v) for v in self.offsets_ms.values()), default=0.0)
+def hear_clicks(recording: np.ndarray, sample_rate: int, signal: TestSignal) -> list[list[Click]]:
+    """The clicks of every beat, each as an onset time within its beat.
+
+    Positions are relative to a window laid over each beat so that no click
+    straddles a window edge: the window starts in the middle of the longest
+    silence of the beat. Only differences within one beat are ever used, so
+    the window's own position — and any drift of the phone's clock — cancels.
+    """
+    envelope = correlation_envelope(
+        recording,
+        signal.reference(sample_rate),
+        sample_rate=sample_rate,
+        f_start=signal.f_start,
+        f_end=signal.f_end,
+    )
+    period = signal.period_seconds * sample_rate
+    beats = int(len(envelope) // period)
+    if beats < 1:
+        return []
+
+    noise = estimate_noise_floor(envelope)
+    floor = detection_threshold(noise, int(period), DEFAULT_MIN_PSR_DB)
+
+    width = int(period)
+    profile = np.zeros(width)
+    for k in range(beats):
+        start = round(k * period)
+        chunk = envelope[start : start + width]
+        profile[: len(chunk)] = np.maximum(profile[: len(chunk)], chunk)
+    loud = np.flatnonzero(profile >= max(floor, CLICK_RATIO * profile.max()))
+    if len(loud) == 0:
+        return [[] for _ in range(beats)]
+
+    # The window begins in the middle of the widest quiet stretch, wrapping round.
+    gaps = np.diff(np.concatenate([loud, [loud[0] + width]]))
+    widest = int(np.argmax(gaps))
+    origin = (loud[widest] + gaps[widest] // 2) % width
+
+    gap = CLICK_GAP_MS * sample_rate / 1000.0
+    heard: list[list[Click]] = []
+    for k in range(-1, beats):
+        start = round(origin + k * period)
+        stop = start + width
+        if start < 0 or stop > len(envelope):
+            continue
+        window = envelope[start:stop]
+        peak = float(window.max())
+        if peak < floor:
+            heard.append([])
+            continue
+        threshold = max(floor, CLICK_RATIO * peak)
+        heard.append(_clicks_in(window, threshold, gap, sample_rate))
+    return heard
+
+
+def _clicks_in(window: np.ndarray, threshold: float, gap: float, sample_rate: int) -> list[Click]:
+    above = np.flatnonzero(window >= threshold)
+    if len(above) == 0:
+        return []
+    # Split wherever the envelope stays below the threshold for longer than a
+    # click's own tail of reflections.
+    breaks = np.flatnonzero(np.diff(above) > gap)
+    groups = np.split(above, breaks + 1)
+    clicks = []
+    for group in groups:
+        first, last = int(group[0]), int(group[-1])
+        segment = window[first : last + 1]
+        top = float(segment.max())
+        onset = first + int(np.flatnonzero(segment >= ONSET_RATIO * top)[0])
+        while onset + 1 <= last and window[onset + 1] >= window[onset]:
+            onset += 1
+        position = _parabolic_peak(window, onset)
+        clicks.append(Click(position_ms=position * 1000.0 / sample_rate, height=top))
+    return clicks
+
+
+@dataclass(frozen=True)
+class PairHearing:
+    """What one recording of two speakers sounded like."""
+
+    gap_ms: float | None
+    """Between the two clicks, earlier to later; ``None`` when they were heard
+    as one."""
+
+    beats: int
+    """Beats that agreed on this."""
+
+    silent: bool = False
+
+
+def hear_pair(heard: Sequence[Sequence[Click]], *, guard: int = GUARD_BEATS) -> PairHearing:
+    """Reduce the beats of a two-speaker recording to one gap.
+
+    When a beat has more than two clicks (a strong late reflection standing
+    apart), the two loudest are taken.
+    """
+    usable = list(heard[guard:]) if len(heard) > guard else list(heard)
+    gaps: list[float] = []
+    single = 0
+    for clicks in usable:
+        if len(clicks) == 1:
+            single += 1
+        elif len(clicks) >= 2:
+            pair = sorted(sorted(clicks, key=lambda c: -c.height)[:2], key=lambda c: c.position_ms)
+            gaps.append(pair[1].position_ms - pair[0].position_ms)
+    if not gaps and not single:
+        return PairHearing(None, 0, silent=True)
+    if single > len(gaps):
+        return PairHearing(None, single)
+    return PairHearing(float(np.median(gaps)), len(gaps))
+
+
+def count_clicks(heard: Sequence[Sequence[Click]], *, guard: int = GUARD_BEATS) -> int | None:
+    """How many separate clicks most beats had."""
+    usable = [len(c) for c in (heard[guard:] if len(heard) > guard else heard) if c]
+    if not usable:
+        return None
+    values, counts = np.unique(usable, return_counts=True)
+    return int(values[int(np.argmax(counts))])
+
+
+# ----------------------------------------------------------------- reasoning
+
+
+@dataclass(frozen=True)
+class StepReading:
+    """One step: the pair heard at two delay settings, and what it implies."""
+
+    settings: tuple[int, int]
+    gaps_ms: tuple[float | None, float | None]
+    offset_ms: float | None
+    """Speaker minus reference at the delay in force before the step;
+    positive means the speaker is late."""
+
+    gain: float | None
+    """Arrival movement per millisecond written."""
+
+
+def solve_step(
+    settings: tuple[int, int],
+    gaps: tuple[float | None, float | None],
+    *,
+    current: int,
+    expected_sign: int,
+) -> tuple[float, float, bool] | None:
+    """Offset at ``current`` and gain, from two gaps of unknown orientation.
+
+    Each gap is the speaker's position relative to the reference up to sign
+    (a merged pair is a gap of about zero). The pair of signs must make the
+    speaker move by about the distance between the settings, in the direction
+    its setting runs. Returns ``(offset, gain, exact)`` — ``exact`` is false
+    when one recording heard a single click, so the answer is only coarse —
+    or ``None`` when no reading of the two gaps makes sense.
+    """
+    a1, a2 = settings
+    span = a2 - a1
+    if span == 0:
+        return None
+
+    options1 = [0.0] if gaps[0] is None else [gaps[0], -gaps[0]]
+    options2 = [0.0] if gaps[1] is None else [gaps[1], -gaps[1]]
+    low, high = GAIN_LIMITS
+    best: tuple[float, float, float] | None = None
+    for prefer in (expected_sign, -expected_sign):
+        for r1 in options1:
+            for r2 in options2:
+                gain = (r2 - r1) / span
+                if gain == 0 or (1 if gain > 0 else -1) != prefer:
+                    continue
+                # A merged recording only bounds the position, so allow the
+                # gain to be off by what that hides.
+                slack = (CLICK_GAP_MS / abs(span)) if None in gaps else 0.0
+                if not low - slack <= abs(gain) <= high + slack:
+                    continue
+                score = abs(abs(gain) - 1.0)
+                if best is None or score < best[0]:
+                    best = (score, r1, gain)
+        if best is not None:
+            break
+    if best is None:
+        return None
+    _, r1, gain = best
+    offset = r1 - gain * (a1 - current)
+    return offset, gain, None not in gaps
+
+
+# ------------------------------------------------------------------ the run
 
 
 @dataclass(frozen=True)
@@ -103,38 +299,29 @@ class ReferenceSpeaker:
     final_adjust_ms: int
     first_offset_ms: float | None
     final_offset_ms: float | None
-    gain: float
-    """How far the arrival moved per millisecond written: ``1`` for a delay,
-    ``-1`` for an advance, as learned in this run or assumed when no write
-    gave evidence."""
+    """At ``final_adjust_ms``, as last measured or predicted from the last step."""
 
+    gain: float
     learned: bool = False
     limited: bool = False
-    """The setting reached the end of its range before the speaker caught up."""
-
     unresponsive: bool = False
-    """A write moved nothing, so no more were made."""
-
     sign_known: bool = False
-    """The direction of this speaker's setting is specified rather than probed."""
+    history_ms: tuple[float, ...] = ()
+    """The offset measured at each step, before that step's correction."""
 
 
 @dataclass(frozen=True)
 class ReferenceReport:
     reference_id: str
     tolerance_ms: float
-    steps: tuple[ReferenceStep, ...]
     speakers: tuple[ReferenceSpeaker, ...]
     converged: bool
     applied: tuple[tuple[str, int], ...] = ()
-    """Every write, in order, across all steps."""
-
     sign: int = 1
-    """The session-wide convention the run started from."""
-
     observed_sign: int | None = None
-    """What the speakers with no specified direction agreed a positive delay
-    does, when at least one of them gave evidence and none disagreed."""
+    together_clicks: int | None = None
+    """Separate clicks heard per beat with every speaker playing at the end;
+    one means they fused."""
 
     problems: tuple[str, ...] = field(default=())
 
@@ -145,31 +332,35 @@ class ReferenceReport:
             self.reference_id,
         )
 
-    @property
-    def spread_before_ms(self) -> float:
-        return self.steps[0].pass_.relative_spread_ms()
-
-    @property
-    def spread_after_ms(self) -> float | None:
-        return self.steps[-1].pass_.relative_spread_ms() if len(self.steps) > 1 else None
+    def _others(self) -> list[ReferenceSpeaker]:
+        return [s for s in self.speakers if s.player_id != self.reference_id]
 
     @property
     def worst_before_ms(self) -> float:
-        return self.steps[0].worst_ms
+        values = [abs(s.first_offset_ms) for s in self._others() if s.first_offset_ms is not None]
+        return max(values, default=0.0)
 
     @property
     def worst_after_ms(self) -> float:
-        return self.steps[-1].worst_ms
+        values = [abs(s.final_offset_ms) for s in self._others() if s.final_offset_ms is not None]
+        return max(values, default=0.0)
 
     @property
-    def together(self) -> TogetherCheck | None:
-        return self.steps[-1].pass_.together
+    def history_ms(self) -> list[float]:
+        """The worst offset step by step, across speakers."""
+        longest = max((len(s.history_ms) for s in self._others()), default=0)
+        return [
+            max(
+                abs(s.history_ms[min(i, len(s.history_ms) - 1)])
+                for s in self._others()
+                if s.history_ms
+            )
+            for i in range(longest)
+        ]
 
     @property
     def improved(self) -> bool:
-        return self.converged or (
-            len(self.steps) > 1 and self.worst_after_ms < self.worst_before_ms
-        )
+        return self.converged or self.worst_after_ms < self.worst_before_ms
 
 
 def _bounds(player: PlayerInfo) -> tuple[int, int]:
@@ -178,10 +369,10 @@ def _bounds(player: PlayerInfo) -> tuple[int, int]:
     return player.delay_range_ms
 
 
-def _offsets(pass_: MeasurementPass, reference_id: str) -> dict[str, float]:
-    latencies = pass_.latencies_ms
-    base = latencies[reference_id]
-    return {pid: value - base for pid, value in latencies.items() if pid != reference_id}
+def _step_settings(current: int, bounds: tuple[int, int]) -> tuple[int, int]:
+    low, high = bounds
+    first = max(low, min(current - NUDGE_MS, high - 2 * NUDGE_MS))
+    return first, min(high, first + 2 * NUDGE_MS)
 
 
 async def calibrate_to_reference(
@@ -193,27 +384,18 @@ async def calibrate_to_reference(
     signal_url="",
     sign: int = 1,
     tolerance_ms: float = DEFAULT_TOLERANCE_MS,
-    max_passes: int = DEFAULT_MAX_PASSES,
+    max_steps: int = DEFAULT_MAX_STEPS,
     sleep: Sleeper = asyncio.sleep,
     progress: ProgressCallback | None = None,
 ) -> ReferenceReport:
-    """Pull every speaker onto the reference: measure, adjust, measure again.
-
-    The reference's own delay is never written. Each other speaker's delay is
-    moved by its measured offset from the reference, divided by what the
-    previous step showed a millisecond of delay actually does on that speaker,
-    until every speaker is within ``tolerance_ms`` or ``max_passes``
-    measurements have been made. Every pass after the first ends with all
-    speakers playing at once, so the last one also confirms the result the way
-    it is heard.
-    """
-    if max_passes < 1:
-        raise ValueError(f"max_passes must be >= 1, got {max_passes}")
+    """Bring every speaker's click onto the reference's, one speaker at a time."""
+    if max_steps < 1:
+        raise ValueError(f"max_steps must be >= 1, got {max_steps}")
     if tolerance_ms < 0.5:
-        # The setting is whole milliseconds: half of one is the best it can do.
         raise ValueError(f"tolerance_ms must be at least 0.5, got {tolerance_ms}")
 
-    cfg = config or SessionConfig()
+    cfg = replace(config or SessionConfig(), period_seconds=BEAT_SECONDS)
+    signal = cfg.build_signal(BEATS)
     players = [p for p in await backend.list_players() if p.is_calibratable]
     if len(players) < 2:
         raise ValueError(
@@ -232,233 +414,249 @@ async def calibrate_to_reference(
                 "колонок",
             )
         )
-    # The reference opens the round plan, and the leader of the group is the
-    # first in the list; keeping it first makes it both.
-    players = [by_id[reference_id], *[p for p in players if p.player_id != reference_id]]
-    names = {p.player_id: p.name for p in players}
+    ids = [reference_id, *[p.player_id for p in players if p.player_id != reference_id]]
+    names = {pid: by_id[pid].name for pid in ids}
 
-    adjust = {p.player_id: p.sync_adjust_ms for p in players}
-    start_adjust = dict(adjust)
-    gain = {p.player_id: float(p.delay_sign or sign) for p in players}
-    learned: set[str] = set()
-    limited: set[str] = set()
-    unresponsive: set[str] = set()
-    problems: list[str] = []
+    await backend.set_group(reference_id, ids)
+    await confirm_group(backend, reference_id, ids, sleep=sleep)
+
     applied: list[tuple[str, int]] = []
-    steps: list[ReferenceStep] = []
-    last_write: dict[str, int] = {}
-
-    for index in range(max_passes):
-        _report(
-            progress,
-            stage="pass",
-            which="reference",
-            iteration=index + 1,
-            passes=max_passes,
-            players=len(players),
+    problems: list[str] = []
+    explained: set[str] = set()
+    results: list[ReferenceSpeaker] = [
+        ReferenceSpeaker(
+            player_id=reference_id,
+            name=names[reference_id],
+            start_adjust_ms=by_id[reference_id].sync_adjust_ms,
+            final_adjust_ms=by_id[reference_id].sync_adjust_ms,
+            first_offset_ms=0.0,
+            final_offset_ms=0.0,
+            gain=1.0,
         )
-        pass_ = await measure_once(
-            backend,
-            recorder,
-            players,
-            reference_id=reference_id,
-            config=cfg,
-            signal_url=signal_url,
-            sleep=sleep,
-            progress=progress,
-            together=index > 0,
-        )
-        problems.extend(pass_.analysis.problems)
-        if index == 0:
-            problems.extend(_check_the_rounds_isolated(pass_, players))
+    ]
 
-        if reference_id not in pass_.latencies_ms:
-            problems.append(
-                say(
-                    en=f"the reference «{names[reference_id]}» was not heard, so nothing "
-                    "could be measured against it. Check that it plays, or pick another.",
-                    ru=f"опорную колонку «{names[reference_id]}» не было слышно, и мерить "
-                    "остальных не от чего. Проверьте, что она играет, или выберите другую.",
+    async def write(pid: str, value: int) -> None:
+        await backend.set_sync_adjust(pid, value)
+        applied.append((pid, value))
+        await sleep(SETTLE_SECONDS)
+
+    async def listen(audible: Sequence[str], stage: dict) -> list[list[Click]]:
+        for pid in ids:
+            await backend.set_muted(pid, pid not in audible)
+        await confirm_mute(backend, {pid: pid not in audible for pid in ids}, sleep=sleep)
+        _report(progress, stage="beats", **stage)
+        await recorder.start(signal)
+        try:
+            await backend.play_url(reference_id, _resolve_url(signal_url, signal))
+            await sleep(BEATS * BEAT_SECONDS + cfg.settle_seconds)
+        finally:
+            await backend.stop(reference_id)
+            recording, rate = await recorder.stop()
+        return hear_clicks(recording, rate, signal)
+
+    try:
+        for position, pid in enumerate(ids[1:], start=1):
+            player = by_id[pid]
+            expected = player.delay_sign or sign
+            bounds = _bounds(player)
+            current = player.sync_adjust_ms
+            start = current
+            history: list[float] = []
+            gain: float = float(expected)
+            learned = limited = unresponsive = converged = False
+            final_offset: float | None = None
+
+            for step in range(max_steps):
+                settings = _step_settings(current, bounds)
+                gaps: list[float | None] = []
+                silent = False
+                for which, value in enumerate(settings):
+                    await write(pid, value)
+                    hearing = hear_pair(
+                        await listen(
+                            (reference_id, pid),
+                            {
+                                "player_id": pid,
+                                "speaker": position,
+                                "speakers": len(ids) - 1,
+                                "step": step + 1,
+                                "steps": max_steps,
+                                "take": which + 1,
+                            },
+                        )
+                    )
+                    silent = silent or hearing.silent
+                    gaps.append(hearing.gap_ms)
+
+                solved = (
+                    None
+                    if silent
+                    else solve_step(
+                        settings, (gaps[0], gaps[1]), current=current, expected_sign=expected
+                    )
+                )
+                if solved is None:
+                    unresponsive = True
+                    if silent:
+                        problems.append(_silent(names[pid], names[reference_id]))
+                        explained.add(pid)
+                    elif gaps[0] is None and gaps[1] is None:
+                        problems.append(_one_click(names[pid], names[reference_id]))
+                        explained.add(pid)
+                    await write(pid, current)
+                    break
+
+                offset, gain, exact = solved
+                learned = True
+                history.append(offset)
+                _report(
+                    progress,
+                    stage="offset",
+                    player_id=pid,
+                    step=step + 1,
+                    offset_ms=round(offset, 2),
+                )
+
+                if exact and abs(offset) <= tolerance_ms:
+                    final_offset = offset
+                    converged = True
+                    await write(pid, current)
+                    break
+
+                low, high = bounds
+                wanted = current - offset / gain
+                target = round(min(max(wanted, low), high))
+                limited = not low - 0.5 <= wanted <= high + 0.5
+                final_offset = offset + gain * (target - current)
+                current = target
+                await write(pid, current)
+                if limited and step > 0:
+                    break
+
+            results.append(
+                ReferenceSpeaker(
+                    player_id=pid,
+                    name=names[pid],
+                    start_adjust_ms=start,
+                    final_adjust_ms=current,
+                    first_offset_ms=history[0] if history else None,
+                    final_offset_ms=final_offset,
+                    gain=gain,
+                    learned=learned,
+                    limited=limited and not converged,
+                    unresponsive=unresponsive,
+                    sign_known=player.delay_sign is not None,
+                    history_ms=tuple(history),
                 )
             )
-            break
 
-        offsets = _offsets(pass_, reference_id)
-        step = ReferenceStep(pass_=pass_, offsets_ms=offsets, adjust_ms=dict(adjust))
-
-        # What the last write actually did, per speaker. The reference is the
-        # yardstick for both passes, so a speaker's change in offset is its
-        # own movement alone.
-        if steps:
-            previous = steps[-1].offsets_ms
-            for pid, written in last_write.items():
-                if pid not in offsets or pid not in previous or abs(written) < MIN_GAIN_EVIDENCE_MS:
-                    continue
-                ratio = (offsets[pid] - previous[pid]) / written
-                if abs(ratio) < IGNORED_GAIN:
-                    unresponsive.add(pid)
-                    continue
-                low, high = GAIN_LIMITS
-                gain[pid] = (1.0 if ratio > 0 else -1.0) * min(max(abs(ratio), low), high)
-                learned.add(pid)
-
-        steps.append(step)
-        _report(
-            progress,
-            stage="offsets",
-            iteration=index + 1,
-            worst_ms=round(step.worst_ms, 2),
-            offsets_ms={pid: round(v, 2) for pid, v in offsets.items()},
-        )
-
-        pending = {
-            pid: value
-            for pid, value in offsets.items()
-            if abs(value) > tolerance_ms and pid not in unresponsive
-        }
-        if not pending or index == max_passes - 1:
-            break
-
-        last_write = {}
-        writes: list[tuple[str, int]] = []
-        for pid, offset in pending.items():
-            low, high = _bounds(by_id[pid])
-            wanted = adjust[pid] - offset / gain[pid]
-            target = round(min(max(wanted, low), high))
-            if not low - 0.5 <= wanted <= high + 0.5:
-                limited.add(pid)
-            else:
-                limited.discard(pid)
-            if target == adjust[pid]:
-                continue
-            writes.append((pid, target))
-
-        if not writes:
-            break
-
-        _report(progress, stage="applying", writes=len(writes), iteration=index + 1)
-        for pid, target in writes:
-            await backend.set_sync_adjust(pid, target)
-            last_write[pid] = target - adjust[pid]
-            adjust[pid] = target
-            applied.append((pid, target))
-
-    final = steps[-1] if steps else None
-    if final is None:  # the reference went unheard on the very first pass
-        raise RuntimeError(" ".join(dict.fromkeys(problems)))
+        # The way it will be heard: everyone at once, one click per beat.
+        together = count_clicks(await listen(ids, {"player_id": "*"}))
+    finally:
+        for pid in ids:
+            await backend.set_muted(pid, False)
 
     converged = all(
-        abs(final.offsets_ms.get(pid, float("inf"))) <= tolerance_ms
-        for pid in names
-        if pid != reference_id
+        s.final_offset_ms is not None and abs(s.final_offset_ms) <= tolerance_ms
+        for s in results[1:]
     )
-
-    speakers = tuple(
-        ReferenceSpeaker(
-            player_id=pid,
-            name=names[pid],
-            start_adjust_ms=start_adjust[pid],
-            final_adjust_ms=adjust[pid],
-            first_offset_ms=0.0 if pid == reference_id else steps[0].offsets_ms.get(pid),
-            final_offset_ms=0.0 if pid == reference_id else final.offsets_ms.get(pid),
-            gain=gain[pid],
-            learned=pid in learned,
-            limited=pid in limited and abs(final.offsets_ms.get(pid, 0.0)) > tolerance_ms,
-            unresponsive=pid in unresponsive,
-            sign_known=by_id[pid].delay_sign is not None,
+    problems.extend(_explain(results, names[reference_id], tolerance_ms, converged, explained))
+    if together is not None and together > 1:
+        problems.append(
+            say(
+                en=f"with every speaker playing, {together} separate clicks are still heard "
+                "per beat.",
+                ru=f"когда играют все колонки сразу, на каждый удар всё ещё слышно "
+                f"{together} отдельных щелчка.",
+            )
         )
-        for pid in names
-    )
 
-    problems.extend(_explain(speakers, reference_id, names, tolerance_ms, final, converged))
-    if final.pass_.together is not None:
-        problems.extend(final.pass_.together.problems)
-
+    # No observed_sign: with two clicks of unknown owner, "the later click is
+    # the speaker and the setting delays" and "the earlier click is the speaker
+    # and the setting advances" fit the same gaps — and lead to the same delay
+    # to write. Good for the alignment, useless as evidence of direction.
     return ReferenceReport(
         reference_id=reference_id,
         tolerance_ms=tolerance_ms,
-        steps=tuple(steps),
-        speakers=speakers,
+        speakers=tuple(results),
         converged=converged,
         applied=tuple(applied),
         sign=sign,
-        observed_sign=_observed_sign(speakers),
+        together_clicks=together,
         problems=tuple(dict.fromkeys(problems)),
     )
 
 
-def _observed_sign(speakers: Sequence[ReferenceSpeaker]) -> int | None:
-    """The convention the unspecified settings showed, if they agree on one."""
-    seen = {1 if s.gain > 0 else -1 for s in speakers if s.learned and not s.sign_known}
-    return seen.pop() if len(seen) == 1 else None
+def _silent(name: str, reference: str) -> str:
+    return say(
+        en=f"nothing was heard while «{name}» and «{reference}» played — check the "
+        "microphone and that both speakers are on.",
+        ru=f"пока играли «{name}» и «{reference}», микрофон ничего не услышал — проверьте "
+        "микрофон и что обе колонки включены.",
+    )
+
+
+def _one_click(name: str, reference: str) -> str:
+    return say(
+        en=f"only one click was heard with «{name}» and «{reference}» playing, whatever "
+        f"«{name}»'s delay was set to — it is probably silent (muted, off, or not in the "
+        "group), or it ignores the delay setting.",
+        ru=f"когда играли «{name}» и «{reference}», был слышен только один щелчок, как бы ни "
+        f"ставили задержку «{name}», — скорее всего, она молчит (заглушена, выключена или не "
+        "в группе) или не реагирует на настройку задержки.",
+    )
 
 
 def _explain(
     speakers: Sequence[ReferenceSpeaker],
-    reference_id: str,
-    names: dict[str, str],
+    reference: str,
     tolerance_ms: float,
-    final: ReferenceStep,
     converged: bool,
+    explained: set[str],
 ) -> list[str]:
-    reference = names[reference_id]
     notes: list[str] = []
-    for speaker in speakers:
-        if speaker.player_id == reference_id:
+    for speaker in speakers[1:]:
+        if speaker.player_id in explained:
             continue
-        offset = speaker.final_offset_ms
-        if offset is None:
+        if speaker.unresponsive:
             notes.append(
                 say(
-                    en=f"«{speaker.name}» was not heard in the last pass, so it was not aligned.",
-                    ru=f"«{speaker.name}» не было слышно в последнем замере, её не выровняли.",
+                    en=f"«{speaker.name}»: the clicks did not move the way its delay was "
+                    "changed, so it was left where it was. Either the player ignores this "
+                    "setting until it restarts, or its click could not be told apart from "
+                    f"«{reference}».",
+                    ru=f"«{speaker.name}»: щелчки не сдвинулись так, как меняли задержку, — "
+                    "колонку оставили как была. Либо плеер подхватывает настройку только "
+                    "после перезапуска, либо её щелчок не удалось отличить от "
+                    f"«{reference}».",
                 )
             )
-        elif speaker.unresponsive:
+        elif speaker.limited and speaker.final_offset_ms is not None:
             notes.append(
                 say(
-                    en=f"«{speaker.name}» did not move when its delay was changed — it "
-                    f"stays {offset:+.1f} ms from «{reference}». The player may ignore the "
-                    "setting until it is restarted.",
-                    ru=f"«{speaker.name}» не сдвинулась, когда ей поменяли задержку, — "
-                    f"осталась на {offset:+.1f} мс от «{reference}». Возможно, плеер "
-                    "подхватывает настройку только после перезапуска.",
-                )
-            )
-        elif speaker.limited:
-            notes.append(
-                say(
-                    en=f"«{speaker.name}» ran out of delay range {offset:+.1f} ms away from "
-                    f"«{reference}». Its setting cannot move it further that way; pick a "
-                    "reference it can reach (on a setting that can only advance, one at "
-                    "least as fast as it).",
-                    ru=f"у «{speaker.name}» кончился диапазон задержки на {offset:+.1f} мс от "
-                    f"«{reference}»: дальше в эту сторону её не сдвинуть. Выберите опорной "
-                    "колонку, до которой она дотягивается (если настройка умеет только "
-                    "торопить — не медленнее её).",
+                    en=f"«{speaker.name}» ran out of delay range {speaker.final_offset_ms:+.1f} ms "
+                    f"away from «{reference}»: its setting cannot move it further that way.",
+                    ru=f"у «{speaker.name}» кончился диапазон задержки на "
+                    f"{speaker.final_offset_ms:+.1f} мс от «{reference}»: дальше в эту сторону "
+                    "её не сдвинуть.",
                 )
             )
         elif speaker.learned and abs(abs(speaker.gain) - 1.0) > 0.15:
             notes.append(
                 say(
                     en=f"«{speaker.name}» moves {abs(speaker.gain):.2f} ms per millisecond of "
-                    "delay rather than 1 — a one-shot calibration misses it, which is what "
-                    "the repeated passes are for.",
+                    "delay rather than 1; that was measured and allowed for.",
                     ru=f"«{speaker.name}» сдвигается на {abs(speaker.gain):.2f} мс на каждую "
-                    "миллисекунду задержки, а не на 1 — разовая калибровка такое "
-                    "промахивает, для этого и нужны повторные замеры.",
+                    "миллисекунду задержки, а не на 1; это измерено и учтено.",
                 )
             )
-
     if not converged and not notes:
         notes.append(
             say(
-                en=f"after the last pass the worst speaker is still {final.worst_ms:.1f} ms from «{reference}» "
-                f"(tolerance {tolerance_ms:g} ms). Run it again, with more chirps per "
-                "speaker if the room is noisy.",
-                ru=f"после последнего замера худшая колонка всё ещё в {final.worst_ms:.1f} мс "
-                f"от «{reference}» (допуск {tolerance_ms:g} мс). Запустите ещё раз; если в "
-                "комнате шумно — с большим числом свистов на колонку.",
+                en=f"a speaker is still more than {tolerance_ms:g} ms from «{reference}» after "
+                "the last step. Run it again; if the room is noisy, make it quieter.",
+                ru=f"после последнего шага колонка всё ещё дальше {tolerance_ms:g} мс от "
+                f"«{reference}». Запустите ещё раз; если шумно — сделайте потише.",
             )
         )
     return notes

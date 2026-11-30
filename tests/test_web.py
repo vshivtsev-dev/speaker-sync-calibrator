@@ -152,7 +152,15 @@ async def test_cached_track_is_exactly_a_fresh_render(state):
 
 @pytest.mark.parametrize(
     "query",
-    ["?chirps=0", "?chirps=9999", "?chirps=abc", "?chirps=4&rate=22050", "?chirps=4&rate=x"],
+    [
+        "?chirps=0",
+        "?chirps=9999",
+        "?chirps=abc",
+        "?chirps=4&rate=22050",
+        "?chirps=4&rate=x",
+        "?chirps=4&period=0.1",
+        "?chirps=4&period=x",
+    ],
 )
 async def test_track_endpoint_rejects_nonsense(state, query):
     client = await client_for(create_app(state))
@@ -170,7 +178,7 @@ async def test_signal_url_points_at_the_configured_address(state):
     signal = state.session_config.build_signal(20)
 
     assert (
-        state.signal_url(signal) == "http://speaker-sync:8080/signal.wav?chirps=20&rate=44100"
+        state.signal_url(signal) == "http://speaker-sync:8080/signal.wav?chirps=20&rate=44100&period=1.3"
     )
 
 
@@ -844,7 +852,8 @@ async def test_a_reference_run_is_described_for_the_page(state):
     assert described["converged"] is True
     assert described["reference_name"] == "Спальня (Bluetooth)"
     assert described["worst_after_ms"] <= 1.0
-    assert len(described["history_ms"]) == described["passes"] == 2
+    assert described["together_clicks"] == 1
+    assert len(described["history_ms"]) == 2
     reference = next(p for p in described["players"] if p["is_reference"])
     assert reference["player_id"] == "bt"
     assert reference["start_adjust_ms"] == reference["final_adjust_ms"] == 0
