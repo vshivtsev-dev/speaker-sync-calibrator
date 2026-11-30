@@ -52,13 +52,31 @@ division lacks:
 
 ### And "play together, then slowly pull them into line"?
 
-A closed loop that keeps adjusting `sync_adjust` while listening
-has no accuracy advantage. To know which way to move it has to tell the
-arrivals apart, and that is the same measurement. It would also mean dozens
-of setting writes during playback, each of which a player may answer with
-a resync. Measuring once, writing once, then measuring again to verify (as
-the calibrator does) reaches the same end state in a single step and proves
-it.
+Played *together*, a closed loop cannot tell which speaker is which: to know
+which way to move a delay it has to separate the arrivals, which is the solo
+measurement again. So the loop the calibrator offers keeps the solo rounds
+and closes around them instead: **Calibrate to the reference** measures
+every speaker against one chosen speaker, writes the difference, and
+measures again, until each is within 1 ms (`speaker_sync.calibration.reference`).
+
+What that buys over measure-once-write-once is robustness to the *write*, not
+to the measurement. The one-shot solver assumes a write of N ms moves the
+arrival by N ms. When a player does not honour that — a different scale, a
+resync onto a slightly different buffer position, a direction nobody
+documented — one shot leaves the difference behind and verification can
+only report it. The loop reads each speaker's actual response off the change
+between two passes (the reference is the yardstick in both, so nothing else
+enters), uses it for the next step, and stops writing to a speaker that did
+not move at all.
+
+The cost is time: a pass for three speakers is about 26 s plus the
+6.5 s all-together round, and an exact 1:1 setting needs two passes, the
+second only confirming. Writes are batched once per pass, because each one
+may make the player reload.
+
+As for the phone: every offset is a difference between two speakers inside
+one unbroken recording, so the microphone's own input latency is common to
+both and cancels — in this mode and in the one-shot one alike.
 
 ## The test signal
 

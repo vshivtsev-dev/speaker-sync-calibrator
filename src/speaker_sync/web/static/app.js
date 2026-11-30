@@ -121,6 +121,28 @@ const STRINGS = {
     saved: (v) => `Position “${v.name}” saved.`,
     save_failed: 'Not saved: ',
     no_microphone: 'No access to the microphone: ',
+    reference_label: 'Reference speaker',
+    run_reference: 'Calibrate to the reference',
+    run_reference_note: '“Calibrate to the reference” leaves the reference speaker alone and'
+      + ' pulls every other one onto it: measure each speaker against the reference, move'
+      + ' its delay by the difference, measure again — until all are within 1 ms, up to'
+      + ' five passes. The phone\'s own latency cancels, because every speaker is compared'
+      + ' with the reference in the same recording. Pick the steadiest speaker as the'
+      + ' reference — the one whose latency does not wander, typically a wired one.'
+      + ' The others can be moved either way within ±500 ms; only a setting that can'
+      + ' just advance (Sendspin) cannot catch up with a reference slower than it.',
+    reference_pass: (v) => `Pass ${v.iteration} of up to ${v.passes}…`,
+    reference_offsets: (v) => `Pass ${v.iteration}: furthest speaker ${v.worst} ms from the reference.`,
+    reference_result: (v) => `Against “${v.name}”`,
+    ms_from_reference: 'ms from the reference, worst speaker',
+    reference_pill: 'reference',
+    offset_was: 'was off',
+    offset_now: 'now off',
+    delay: 'delay',
+    out_of_range: 'out of range',
+    no_reaction: 'no reaction',
+    by_pass: (v) => `Furthest from the reference, pass by pass: ${v.history} ms.`,
+    converged: (v) => `Every speaker is within ${v.tol} ms of the reference.`,
   },
   ru: {
     tagline: 'Выравнивание задержек колонок по микрофону телефона',
@@ -218,6 +240,28 @@ const STRINGS = {
     saved: (v) => `Позиция «${v.name}» сохранена.`,
     save_failed: 'Не сохранилось: ',
     no_microphone: 'Нет доступа к микрофону: ',
+    reference_label: 'Опорная колонка',
+    run_reference: 'Калибровать по опорной',
+    run_reference_note: '«Калибровать по опорной» не трогает опорную колонку и подтягивает к ней'
+      + ' остальные: каждая колонка меряется относительно опорной, её задержка сдвигается на'
+      + ' разницу, и замер повторяется — пока все не окажутся в пределах 1 мс, не больше пяти'
+      + ' проходов. Задержка самого телефона сокращается: каждую колонку сравнивают с опорной'
+      + ' в одной и той же записи. Опорной лучше выбрать самую стабильную колонку — ту, у которой'
+      + ' задержка не плавает, обычно проводную. Остальные двигаются в обе стороны в пределах'
+      + ' ±500 мс; только настройка, которая умеет лишь торопить (Sendspin), не догонит'
+      + ' опорную, если та медленнее её.',
+    reference_pass: (v) => `Проход ${v.iteration} из максимум ${v.passes}…`,
+    reference_offsets: (v) => `Проход ${v.iteration}: дальше всех колонка в ${v.worst} мс от опорной.`,
+    reference_result: (v) => `Относительно «${v.name}»`,
+    ms_from_reference: 'мс от опорной у худшей колонки',
+    reference_pill: 'опорная',
+    offset_was: 'расходилась',
+    offset_now: 'теперь',
+    delay: 'задержка',
+    out_of_range: 'нет диапазона',
+    no_reaction: 'не реагирует',
+    by_pass: (v) => `Худшее расхождение с опорной по проходам: ${v.history} мс.`,
+    converged: (v) => `Все колонки в пределах ${v.tol} мс от опорной.`,
   },
 };
 
@@ -266,6 +310,8 @@ let runnable = false;  // enough speakers are switched on to run one
 // to switch it back on again.
 function refreshControls() {
   el('run').disabled = busy || !runnable;
+  el('run-reference').disabled = busy || !runnable || !el('reference').value;
+  el('reference').disabled = busy;
   el('check').disabled = busy || !runnable;
   el('listen').disabled = busy || !runnable;
   el('refresh').disabled = busy;
@@ -371,6 +417,13 @@ function handle(message) {
       setBusy(false);
       break;
 
+    case 'reference_report':
+      showReferenceReport(message);
+      setBusy(false);
+      refreshPlayers();
+      refreshProfiles();
+      break;
+
     case 'report':
       showReport(message);
       setBusy(false);
@@ -390,7 +443,15 @@ let passOffset = 0;
 let passSpan = 1;
 
 function onProgress(message) {
-  if (message.stage === 'pass') {
+  if (message.stage === 'pass' && message.which === 'reference') {
+    passOffset = (message.iteration - 1) / message.passes;
+    passSpan = 1 / message.passes;
+    setStatus(t('reference_pass', message), 'live');
+  } else if (message.stage === 'offsets') {
+    setStatus(t('reference_offsets', {
+      iteration: message.iteration, worst: message.worst_ms.toFixed(1),
+    }), 'live');
+  } else if (message.stage === 'pass') {
     // Two passes either way: measure then prove, or one per track format.
     const second = message.which === 'after' || message.rate === 48000;
     passOffset = second ? 0.5 : 0;
@@ -529,6 +590,7 @@ async function refreshPlayers() {
 
   const ready = players.filter((p) => p.calibratable);
   runnable = ready.length >= 2;
+  fillReferenceChoice(ready);
   refreshControls();
   describeRoundLength();
 
@@ -546,6 +608,27 @@ async function refreshPlayers() {
     setStatus(t('ready', { n: ready.length }));
   }
 }
+
+// The choice is remembered on this device only: it is a preference about the
+// room, not a setting the server needs.
+const REFERENCE_KEY = 'speaker-sync.reference';
+
+function rememberedReference() {
+  try { return localStorage.getItem(REFERENCE_KEY) || ''; } catch { return ''; }
+}
+
+function fillReferenceChoice(ready) {
+  const select = el('reference');
+  const wanted = select.value || rememberedReference();
+  select.innerHTML = ready.map((p) =>
+    `<option value="${escapeAttr(p.player_id)}">${escapeHtml(p.name)}</option>`).join('');
+  if (ready.some((p) => p.player_id === wanted)) select.value = wanted;
+}
+
+el('reference').addEventListener('change', () => {
+  try { localStorage.setItem(REFERENCE_KEY, el('reference').value); } catch { /* private mode */ }
+  refreshControls();
+});
 
 async function setPlayerEnabled(playerId, enabled) {
   try {
@@ -569,6 +652,8 @@ async function setPlayerEnabled(playerId, enabled) {
 function showReport(report) {
   el('result').classList.remove('hidden');
   setProgress(1);
+  el('result-title').textContent = t('result');
+  el('spread-label').textContent = t('ms_spread');
 
   el('before').textContent = report.spread_before_ms.toFixed(0);
   const after = el('after');
@@ -610,6 +695,51 @@ function showReport(report) {
 
   setStatus(t(report.improved ? 'done' : 'done_with_notes'),
             report.improved ? 'ok' : 'err');
+}
+
+function showReferenceReport(report) {
+  el('result').classList.remove('hidden');
+  setProgress(1);
+  el('result-title').textContent = t('reference_result', { name: report.reference_name });
+
+  el('before').textContent = report.worst_before_ms.toFixed(report.worst_before_ms < 10 ? 1 : 0);
+  const after = el('after');
+  after.textContent = report.worst_after_ms.toFixed(report.worst_after_ms < 10 ? 1 : 0);
+  after.className = 'headline ' + (report.converged ? 'good' : 'bad');
+  el('spread-label').textContent = t('ms_from_reference');
+
+  const ms = (v) => (v === null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(1)} ${t('ms')}`);
+  el('corrections').innerHTML =
+    `<thead><tr><th>${t('speaker')}</th><th>${t('offset_was')}</th><th>${t('delay')}</th>`
+    + `<th>${t('offset_now')}</th></tr></thead><tbody>` +
+    report.players.map((p) => {
+      const pill = p.is_reference ? 'reference_pill'
+        : p.unresponsive ? 'no_reaction' : p.limited ? 'out_of_range' : null;
+      return `
+      <tr>
+        <td>${escapeHtml(p.name)}${pill
+          ? ` <span class="pill ${p.is_reference ? 'on' : 'off'}">${t(pill)}</span>` : ''}</td>
+        <td class="num">${p.is_reference ? '' : ms(p.first_offset_ms)}</td>
+        <td class="num">${p.start_adjust_ms === p.final_adjust_ms
+          ? `${p.final_adjust_ms} ${t('ms')}`
+          : `${p.start_adjust_ms} → <b>${p.final_adjust_ms}</b> ${t('ms')}`}</td>
+        <td class="num">${p.is_reference ? '' : ms(p.final_offset_ms)}</td>
+      </tr>`;
+    }).join('') + '</tbody>';
+
+  const notes = report.problems.map((p) => ['bad', p]);
+  if (report.converged) notes.unshift(['', t('converged', { tol: report.tolerance_ms })]);
+  if (report.history_ms.length > 1) {
+    notes.push(['', t('by_pass', { history: report.history_ms.join(' → ') })]);
+  }
+  if (report.together && report.together.confirmed) {
+    notes.push(['', t('together_ok', { spread: report.together.spread_ms.toFixed(1) })]);
+  }
+  el('notes').innerHTML = notes
+    .map(([kind, text]) => `<p class="note ${kind}">${escapeHtml(text)}</p>`)
+    .join('');
+
+  setStatus(t(report.converged ? 'done' : 'done_with_notes'), report.converged ? 'ok' : 'err');
 }
 
 function showCheck(check) {
@@ -741,13 +871,13 @@ function escapeHtml(value) {
 
 // --------------------------------------------------------------------- boot
 
-async function start(kind) {
+async function start(kind, extra) {
   try {
     setBusy(true);
     setProgress(0);
     await openMicrophone();
     if (audio.state === 'suspended') await audio.resume();
-    socket.send(JSON.stringify({ type: kind, chirps_per_round: chosenChirps() }));
+    socket.send(JSON.stringify({ type: kind, chirps_per_round: chosenChirps(), ...extra }));
   } catch (error) {
     if (!window.isSecureContext) {
       // Over plain http there is no microphone API at all, framed or not, and
@@ -766,6 +896,8 @@ async function start(kind) {
 
 el('chirps').addEventListener('input', describeRoundLength);
 el('run').addEventListener('click', () => start('calibrate'));
+el('run-reference').addEventListener('click',
+  () => start('calibrate_reference', { reference_id: el('reference').value }));
 el('check').addEventListener('click', () => start('check'));
 el('listen').addEventListener('click', listen);
 el('save').addEventListener('click', saveProfile);

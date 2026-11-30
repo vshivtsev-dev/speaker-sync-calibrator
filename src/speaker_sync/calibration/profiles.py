@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from speaker_sync.calibration.reference import ReferenceReport
 from speaker_sync.calibration.session import CalibrationReport
 from speaker_sync.calibration.solver import CalibrationSolution, PlayerMeasurement, solve
 from speaker_sync.i18n import say
@@ -86,6 +87,39 @@ class Profile:
                 for correction in report.solution.corrections
             ),
             sign=report.sign,
+            spread_before_ms=report.spread_before_ms,
+            spread_after_ms=report.spread_after_ms,
+        )
+
+    @classmethod
+    def from_reference(cls, name: str, report: ReferenceReport) -> "Profile":
+        """A position from a run aligned to a reference speaker.
+
+        Stored the same way as any other: each speaker's arrival with its
+        delay backed out, so applying it later goes through the same solver.
+        The arrivals are the last pass's offsets from the reference, which is
+        as good an origin as any — only the differences are ever used.
+        """
+        sign = report.observed_sign or report.sign
+        last = report.steps[-1].offsets_ms
+        speakers = []
+        for speaker in report.speakers:
+            offset = 0.0 if speaker.player_id == report.reference_id else last.get(speaker.player_id)
+            if offset is None:
+                continue
+            own_sign = (1 if speaker.gain > 0 else -1) if speaker.sign_known else sign
+            speakers.append(
+                ProfileSpeaker(
+                    player_id=speaker.player_id,
+                    name=speaker.name,
+                    intrinsic_ms=offset - own_sign * speaker.final_adjust_ms,
+                )
+            )
+        return cls(
+            name=name,
+            saved_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            speakers=tuple(speakers),
+            sign=sign,
             spread_before_ms=report.spread_before_ms,
             spread_after_ms=report.spread_after_ms,
         )
