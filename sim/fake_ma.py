@@ -276,7 +276,11 @@ class SimulatedRecorder:
         # The track's beat is whatever the session asked for, as with a real
         # player fetching the URL.
         self._server.config = RoomConfig(
-            **{**self._server.config.__dict__, "period_seconds": signal.period_seconds}
+            **{
+                **self._server.config.__dict__,
+                "period_seconds": signal.period_seconds,
+                "pulse": getattr(signal, "kind", "sweep"),
+            }
         )
         self._server.start_recording()
 

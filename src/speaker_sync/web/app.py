@@ -48,6 +48,7 @@ from speaker_sync.dsp.signals import (
     DEFAULT_SAMPLE_RATE,
     SUPPORTED_TRACK_RATES,
     TestSignal,
+    build_click_signal,
     build_click_track,
     build_test_signal,
     to_wav_bytes,
@@ -72,6 +73,7 @@ def track_wav(
     f_start: float,
     f_end: float,
     sample_rate: int,
+    kind: str = "sweep",
 ) -> bytes:
     """The test track, rendered once per shape and then served as a file.
 
@@ -80,6 +82,11 @@ def track_wav(
     only made the start of playback wait on numpy. The track is deterministic,
     so a cached copy is byte-for-byte what a fresh render would produce.
     """
+    if kind == "click":
+        clicks = build_click_signal(
+            click_count=chirps, period_seconds=period_seconds, sample_rate=sample_rate
+        )
+        return to_wav_bytes(clicks.samples, clicks.sample_rate)
     signal = build_test_signal(
         chirp_count=chirps,
         period_seconds=period_seconds,
@@ -251,6 +258,7 @@ class AppState:
             f"{self.audio_base_url}/signal.wav"
             f"?chirps={signal.chirp_count}&rate={signal.sample_rate}"
             f"&period={signal.period_seconds:g}"
+            + ("&kind=click" if signal.kind == "click" else "")
         )
 
     @property
@@ -593,6 +601,10 @@ def create_app(state: AppState) -> web.Application:
         if not MIN_PERIOD_SECONDS <= period <= MAX_PERIOD_SECONDS:
             raise web.HTTPBadRequest(reason="period out of range")
 
+        kind = request.query.get("kind", "sweep")
+        if kind not in ("sweep", "click"):
+            raise web.HTTPBadRequest(reason="kind must be sweep or click")
+
         return web.Response(
             body=track_wav(
                 chirps,
@@ -601,6 +613,7 @@ def create_app(state: AppState) -> web.Application:
                 cfg.f_start,
                 cfg.f_end,
                 rate,
+                kind,
             ),
             content_type="audio/wav",
             headers={"Cache-Control": "no-store"},

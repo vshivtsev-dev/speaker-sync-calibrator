@@ -51,7 +51,7 @@ from speaker_sync.dsp.detect import (
     detection_threshold,
     estimate_noise_floor,
 )
-from speaker_sync.dsp.signals import TestSignal
+from speaker_sync.dsp.signals import TestSignal, build_click_signal
 from speaker_sync.i18n import say
 from speaker_sync.ma.backend import PlayerInfo, SpeakerBackend
 
@@ -83,6 +83,12 @@ sound — the same first-arrival rule the solo detector uses."""
 
 DEFAULT_TOLERANCE_MS = 1.0
 DEFAULT_MAX_STEPS = 4
+
+CHECK_CLICKS = 8
+CHECK_PERIOD_SECONDS = 1.0
+"""The closing check: a short tick on every speaker at 60 per minute, the
+metronome the delays are set against by ear. Everything is aligned by then, so
+the beat no longer has to be slow."""
 
 GAIN_LIMITS = (0.5, 2.0)
 """How far the arrival may move per millisecond written and still be believed."""
@@ -440,19 +446,21 @@ async def calibrate_to_reference(
         applied.append((pid, value))
         await sleep(SETTLE_SECONDS)
 
-    async def listen(audible: Sequence[str], stage: dict) -> list[list[Click]]:
+    async def listen(
+        audible: Sequence[str], stage: dict, track: TestSignal = signal
+    ) -> list[list[Click]]:
         for pid in ids:
             await backend.set_muted(pid, pid not in audible)
         await confirm_mute(backend, {pid: pid not in audible for pid in ids}, sleep=sleep)
         _report(progress, stage="beats", **stage)
-        await recorder.start(signal)
+        await recorder.start(track)
         try:
-            await backend.play_url(reference_id, _resolve_url(signal_url, signal))
-            await sleep(BEATS * BEAT_SECONDS + cfg.settle_seconds)
+            await backend.play_url(reference_id, _resolve_url(signal_url, track))
+            await sleep(track.chirp_count * track.period_seconds + cfg.settle_seconds)
         finally:
             await backend.stop(reference_id)
             recording, rate = await recorder.stop()
-        return hear_clicks(recording, rate, signal)
+        return hear_clicks(recording, rate, track)
 
     try:
         for position, pid in enumerate(ids[1:], start=1):
@@ -550,8 +558,14 @@ async def calibrate_to_reference(
                 )
             )
 
-        # The way it will be heard: everyone at once, one click per beat.
-        together = count_clicks(await listen(ids, {"player_id": "*"}))
+        # The way it will be heard, and the way it is checked by ear: everyone
+        # at once, a short tick once a second, as from a metronome.
+        ticks = build_click_signal(
+            click_count=CHECK_CLICKS,
+            period_seconds=CHECK_PERIOD_SECONDS,
+            sample_rate=cfg.track_sample_rate,
+        )
+        together = count_clicks(await listen(ids, {"player_id": "*"}, ticks))
     finally:
         for pid in ids:
             await backend.set_muted(pid, False)
@@ -568,6 +582,17 @@ async def calibrate_to_reference(
                 "per beat.",
                 ru=f"когда играют все колонки сразу, на каждый удар всё ещё слышно "
                 f"{together} отдельных щелчка.",
+            )
+        )
+    elif together is None:
+        problems.append(
+            say(
+                en="the closing ticks with every speaker playing were not heard by the "
+                "microphone — they are much quieter than the sweeps. The delays are set; "
+                "check by ear with “Listen to clicks”.",
+                ru="финальные щелчки на всех колонках микрофон не расслышал — они гораздо "
+                "тише свистов. Задержки выставлены; проверьте на слух кнопкой «Послушать "
+                "щелчки».",
             )
         )
 

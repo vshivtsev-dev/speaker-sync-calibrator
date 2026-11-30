@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.2
+- The final check of "Calibrate to the reference" is a short tick, like a metronome, once a second on every speaker at once, instead of the sweeps. The result says whether one tick per beat was heard.
+
 ## 0.2.1
 - **Calibrate to the reference** now works like tuning by ear with a metronome: the reference and one other speaker play a beat together, the microphone hears two clicks, and the other speaker's delay is moved until they become one. No solo rounds. Which click is whose is found by setting the delay twice, 200 ms apart, and seeing which click moves.
 - A beat every 2.5 s, so a speaker up to ±1.2 s off (a Bluetooth bridge ~700 ms behind) is measured correctly. 0.2.0 misread such a gap and wrote a wrong delay.

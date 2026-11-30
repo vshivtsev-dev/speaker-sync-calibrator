@@ -21,6 +21,7 @@ from speaker_sync.dsp.signals import (
     DEFAULT_F_END,
     DEFAULT_F_START,
     DEFAULT_PERIOD_SECONDS,
+    click_waveform,
     exponential_sweep,
 )
 
@@ -147,6 +148,9 @@ class RoomConfig:
     track_rate: int | None = None
     """Sample rate of the track being played, for :attr:`VirtualSpeaker.rate_latency_ms`."""
 
+    pulse: str = "sweep"
+    """What each beat of the track is: ``sweep`` or ``click``."""
+
     seed: int = 0
     amplitude: float = 0.4
     reference_gain: float = field(default=1.0)
@@ -185,12 +189,15 @@ def render_recording(
     rate = cfg.mic_sample_rate
     rng = np.random.default_rng(cfg.seed)
 
-    chirp = exponential_sweep(
-        f_start=cfg.f_start,
-        f_end=cfg.f_end,
-        duration=cfg.chirp_seconds,
-        sample_rate=rate,
-    )
+    if cfg.pulse == "click":
+        chirp = click_waveform(rate)
+    else:
+        chirp = exponential_sweep(
+            f_start=cfg.f_start,
+            f_end=cfg.f_end,
+            duration=cfg.chirp_seconds,
+            sample_rate=rate,
+        )
 
     # A microphone clock that is off by some ppm stretches the observed grid;
     # the detector is told the nominal period and must cope.

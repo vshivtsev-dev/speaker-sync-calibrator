@@ -160,6 +160,7 @@ async def test_cached_track_is_exactly_a_fresh_render(state):
         "?chirps=4&rate=x",
         "?chirps=4&period=0.1",
         "?chirps=4&period=x",
+        "?chirps=4&kind=noise",
     ],
 )
 async def test_track_endpoint_rejects_nonsense(state, query):
@@ -879,3 +880,18 @@ async def test_a_reference_run_can_be_saved_as_a_position(state, tmp_path):
     assert not applied["problems"]
     arrivals = [s.total_latency_ms for s in server.speakers]
     assert max(arrivals) - min(arrivals) <= 1.5
+
+
+async def test_the_closing_ticks_are_served_as_a_click_track(state):
+    from speaker_sync.dsp.signals import build_click_signal
+
+    signal = build_click_signal(click_count=8, period_seconds=1.0, sample_rate=44100)
+    url = state.signal_url(signal)
+    client = await client_for(create_app(state))
+    try:
+        body = await (await client.get(url.replace("http://speaker-sync:8080", ""))).read()
+    finally:
+        await client.close()
+
+    assert url.endswith("&period=1&kind=click")
+    assert body == to_wav_bytes(signal.samples, signal.sample_rate)
