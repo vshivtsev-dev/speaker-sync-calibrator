@@ -128,11 +128,12 @@ const STRINGS = {
       + ' microphone hears two clicks, and the other speaker\'s delay is moved until they'
       + ' become one. To tell whose click is whose, its delay is set twice, 200 ms apart,'
       + ' and the click that moves is its. The reference is never touched. With more'
-      + ' speakers they take turns pairing with the reference; at the end all click together.'
+      + ' speakers they take turns pairing with the reference; at the end all tick together,'
+      + ' a short click once a second, as a check.'
       + ' Pick the steadiest speaker as the reference — the one whose latency does not'
       + ' wander, typically a wired one.',
     reference_beats: (v) => v.player_id === '*'
-      ? 'All speakers together: checking for one click…'
+      ? 'All speakers together, short ticks: checking for one click…'
       : `${v.name} with the reference: step ${v.step}, take ${v.take} of 2…`,
     reference_offset: (v) => `${v.name}: ${v.offset} ms from the reference.`,
     reference_result: (v) => `Against “${v.name}”`,
@@ -250,10 +251,10 @@ const STRINGS = {
       + ' и задержка второй колонки двигается, пока они не сольются в один. Чтобы понять, чей'
       + ' щелчок чей, её задержку ставят дважды, с разницей 200 мс: сдвинувшийся щелчок — её.'
       + ' Опорную не трогают. Если колонок больше двух, они по очереди встают в пару с опорной,'
-      + ' а в конце щёлкают все вместе. Опорной лучше выбрать самую стабильную колонку — ту,'
+      + ' а в конце все вместе щёлкают коротким «цик» раз в секунду — для проверки. Опорной лучше выбрать самую стабильную колонку — ту,'
       + ' у которой задержка не плавает, обычно проводную.',
     reference_beats: (v) => v.player_id === '*'
-      ? 'Все колонки вместе: проверяю, что щелчок один…'
+      ? 'Все колонки вместе, короткие щелчки: проверяю, что щелчок один…'
       : `${v.name} с опорной: шаг ${v.step}, запись ${v.take} из 2…`,
     reference_offset: (v) => `${v.name}: ${v.offset} мс от опорной.`,
     reference_result: (v) => `Относительно «${v.name}»`,

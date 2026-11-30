@@ -93,6 +93,8 @@ class TestSignal:
     chirp_seconds: float
     f_start: float
     f_end: float
+    kind: str = "sweep"
+    """``sweep`` for the measurement chirp, ``click`` for a short tick."""
 
     @property
     def period_samples(self) -> float:
@@ -109,6 +111,8 @@ class TestSignal:
 
     def reference(self, sample_rate: int | None = None) -> np.ndarray:
         """The bare chirp, regenerated at ``sample_rate`` for matched filtering."""
+        if self.kind == "click":
+            return click_waveform(sample_rate or self.sample_rate)
         return exponential_sweep(
             f_start=self.f_start,
             f_end=self.f_end,
@@ -165,12 +169,56 @@ def build_test_signal(
     )
 
 
+CLICK_WIDTH_SECONDS = 0.00005
+CLICK_BAND = (500.0, 10000.0)
+"""Where a click's energy is: it peaks near 3.2 kHz and is broad either side."""
+
+
+def click_waveform(sample_rate: int, width_seconds: float = CLICK_WIDTH_SECONDS) -> np.ndarray:
+    """One click: the derivative of a Gaussian, peak-normalised.
+
+    Broadband, with no DC and no ringing tail, a fraction of a millisecond
+    long — the sound of a metronome's tick rather than a whistle.
+    """
+    half = int(round(5.0 * width_seconds * sample_rate))
+    t = np.arange(-half, half + 1, dtype=np.float64) / sample_rate
+    click = -t * np.exp(-0.5 * (t / width_seconds) ** 2)
+    return click / np.max(np.abs(click))
+
+
+def build_click_signal(
+    *,
+    click_count: int,
+    period_seconds: float,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    amplitude: float = 0.5,
+) -> TestSignal:
+    """Clicks on an exact grid, described like the chirp track so the same
+    analysis reads them: the reference waveform is the click itself."""
+    click = click_waveform(sample_rate) * amplitude
+    period_samples = period_seconds * sample_rate
+    track = np.zeros(int(round(click_count * period_samples)), dtype=np.float64)
+    for index in range(click_count):
+        start = int(round(index * period_samples))
+        track[start : start + len(click)] += click
+    return TestSignal(
+        samples=track,
+        sample_rate=sample_rate,
+        chirp_count=click_count,
+        period_seconds=period_seconds,
+        chirp_seconds=len(click) / sample_rate,
+        f_start=CLICK_BAND[0],
+        f_end=CLICK_BAND[1],
+        kind="click",
+    )
+
+
 def build_click_track(
     *,
     clicks: int = 40,
     interval_seconds: float = 0.5,
     lead_seconds: float = 1.0,
-    click_width_seconds: float = 0.00005,
+    click_width_seconds: float = CLICK_WIDTH_SECONDS,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     amplitude: float = 0.5,
 ) -> np.ndarray:
@@ -184,11 +232,7 @@ def build_click_track(
     Each click is the derivative of a Gaussian — broadband, with no DC and
     no ringing tail — a fraction of a millisecond, centred near 3 kHz.
     """
-    sigma = click_width_seconds
-    half = int(round(5.0 * sigma * sample_rate))
-    t = np.arange(-half, half + 1, dtype=np.float64) / sample_rate
-    click = -t * np.exp(-0.5 * (t / sigma) ** 2)
-    click *= amplitude / np.max(np.abs(click))
+    click = click_waveform(sample_rate, click_width_seconds) * amplitude
 
     lead = int(round(lead_seconds * sample_rate))
     step = interval_seconds * sample_rate

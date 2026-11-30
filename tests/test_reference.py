@@ -71,6 +71,8 @@ async def test_a_bluetooth_bridge_700_ms_behind_is_pulled_onto_the_reference():
     jbl_result = next(s for s in report.speakers if s.player_id == "jbl")
     assert jbl_result.final_adjust_ms == pytest.approx(703, abs=1)
     assert report.together_clicks == 1
+    # The closing check is a short tick, not a sweep, as heard by ear.
+    assert server.config.pulse == "click"
     # Two speakers: nobody is ever muted, they always play together.
     assert muted_rounds(server) == []
 
@@ -171,6 +173,8 @@ async def test_a_speaker_that_ignores_the_write_is_put_back():
     esp32 = next(s for s in report.speakers if s.player_id == "esp32")
     assert esp32.unresponsive
     assert esp32.final_adjust_ms == 0
+    # The closing ticks hear it too: two separate clicks per beat.
+    assert report.together_clicks == 2
     assert [w for w in server.writes if w[0] == "esp32"][-1] == ("esp32", 0)
 
 

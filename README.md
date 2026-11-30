@@ -89,8 +89,8 @@ the reference and how far the speaker really moves per millisecond written,
 so a setting that is not one-to-one is measured, not assumed. The delay is
 set where the clicks coincide and the next step checks it the same way,
 until it is within 1 ms. With more than two speakers the rest are muted while
-a pair is worked on, and at the end all of them play together to confirm one
-click per beat.
+a pair is worked on. At the end all of them play a short tick together, once
+a second like a metronome, to confirm one click per beat.
 
 The slow beat is what lets a Bluetooth bridge 700 ms behind be measured at
 all: offsets up to ±1.2 s are unambiguous. The solo-round calibration repeats
@@ -353,7 +353,7 @@ repository's archive at the ref named by `SPEAKER_SYNC_REF` in
 
 ## Status
 
-Complete and covered by 252 tests that need no hardware: Music Assistant sits
+Complete and covered by 254 tests that need no hardware: Music Assistant sits
 behind a narrow port, and a simulated room renders audio the detector
 genuinely has to measure.
 
