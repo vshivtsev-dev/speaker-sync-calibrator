@@ -429,13 +429,13 @@ def _explain(
             notes.append(
                 say(
                     en=f"«{speaker.name}» ran out of delay range {offset:+.1f} ms away from "
-                    f"«{reference}». Pick as the reference the speaker the others can "
-                    "reach: usually the slowest, or the fastest when the setting can only "
-                    "advance.",
+                    f"«{reference}». Its setting cannot move it further that way; pick a "
+                    "reference it can reach (on a setting that can only advance, one at "
+                    "least as fast as it).",
                     ru=f"у «{speaker.name}» кончился диапазон задержки на {offset:+.1f} мс от "
-                    f"«{reference}». Выберите опорной ту колонку, до которой остальные "
-                    "дотягиваются: обычно самую медленную, а если настройка умеет только "
-                    "торопить — самую быструю.",
+                    f"«{reference}»: дальше в эту сторону её не сдвинуть. Выберите опорной "
+                    "колонку, до которой она дотягивается (если настройка умеет только "
+                    "торопить — не медленнее её).",
                 )
             )
         elif speaker.learned and abs(abs(speaker.gain) - 1.0) > 0.15:

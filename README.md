@@ -89,10 +89,13 @@ verification can only report it. The loop measures what each write actually
 did, learns that speaker's own response, and corrects again. A speaker that
 does not move at all is named instead of written to again and again.
 
-Pick the slowest speaker as the reference, so the others only need delaying.
-On an advance-only setting (Sendspin's `static_delay_ms`) pick the fastest.
-The report says which speaker could not reach the reference if the choice
-does not fit.
+Pick the steadiest speaker as the reference: the one whose latency does not
+wander between sessions, typically a wired one rather than Bluetooth. Every
+pass is measured against it, so its stability is what the whole alignment
+rests on. Music Assistant's `sync_adjust` moves the others either way within
+±500 ms; only an advance-only setting (Sendspin's `static_delay_ms`) cannot
+delay a speaker that is faster than the reference. The report names any
+speaker that could not reach the reference.
 
 Why speakers are measured one at a time rather than all together on different
 tones, and what the research says about the test signal, is in

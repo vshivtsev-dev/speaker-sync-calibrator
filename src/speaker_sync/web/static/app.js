@@ -127,8 +127,10 @@ const STRINGS = {
       + ' pulls every other one onto it: measure each speaker against the reference, move'
       + ' its delay by the difference, measure again — until all are within 1 ms, up to'
       + ' five passes. The phone\'s own latency cancels, because every speaker is compared'
-      + ' with the reference in the same recording. Pick the slowest speaker as the'
-      + ' reference (the fastest if the delay setting can only advance).',
+      + ' with the reference in the same recording. Pick the steadiest speaker as the'
+      + ' reference — the one whose latency does not wander, typically a wired one.'
+      + ' The others can be moved either way within ±500 ms; only a setting that can'
+      + ' just advance (Sendspin) cannot catch up with a reference slower than it.',
     reference_pass: (v) => `Pass ${v.iteration} of up to ${v.passes}…`,
     reference_offsets: (v) => `Pass ${v.iteration}: furthest speaker ${v.worst} ms from the reference.`,
     reference_result: (v) => `Against “${v.name}”`,
@@ -244,8 +246,10 @@ const STRINGS = {
       + ' остальные: каждая колонка меряется относительно опорной, её задержка сдвигается на'
       + ' разницу, и замер повторяется — пока все не окажутся в пределах 1 мс, не больше пяти'
       + ' проходов. Задержка самого телефона сокращается: каждую колонку сравнивают с опорной'
-      + ' в одной и той же записи. Опорной лучше выбрать самую медленную колонку (самую быструю,'
-      + ' если настройка задержки умеет только торопить).',
+      + ' в одной и той же записи. Опорной лучше выбрать самую стабильную колонку — ту, у которой'
+      + ' задержка не плавает, обычно проводную. Остальные двигаются в обе стороны в пределах'
+      + ' ±500 мс; только настройка, которая умеет лишь торопить (Sendspin), не догонит'
+      + ' опорную, если та медленнее её.',
     reference_pass: (v) => `Проход ${v.iteration} из максимум ${v.passes}…`,
     reference_offsets: (v) => `Проход ${v.iteration}: дальше всех колонка в ${v.worst} мс от опорной.`,
     reference_result: (v) => `Относительно «${v.name}»`,
