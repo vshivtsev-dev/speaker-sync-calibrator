@@ -75,23 +75,30 @@ way you will actually hear it.
 
 ### Calibrating to a reference speaker
 
-The other way to run it, and the one closest to setting delays by ear with a
-metronome: choose one speaker as the **reference**. Its delay is never
-touched. Every other speaker is measured against it, its delay is moved by
-the difference, and the group is measured again — over and over until each
-speaker is within 1 ms of the reference, for at most five passes.
+The way it is done by ear with a metronome, with the microphone as the ear.
+Choose one speaker as the **reference**; its delay is never touched. It and
+one other speaker play a beat *together*, one sweep every 2.5 s, and the
+microphone hears two clicks per beat. The other speaker's delay is moved
+until the two become one. No solo rounds, and no time base shared between
+recordings: only the gap between two clicks heard in the same instant.
 
-The single-shot calibration computes every correction from a model — a write
-of N ms moves the arrival by exactly N ms — and verifies it once. A player
-that applies its delay at a different scale, through a buffer counted in
-frames, or the other way round lands off by the difference, and the
-verification can only report it. The loop measures what each write actually
-did, learns that speaker's own response, and corrects again. A speaker that
-does not move at all is named instead of written to again and again.
+The gap does not say whose click is whose. Turning the knob does: every step
+records the pair twice, with the speaker's delay 200 ms apart, and only one
+reading of the two gaps moves by about that much. That gives the offset from
+the reference and how far the speaker really moves per millisecond written,
+so a setting that is not one-to-one is measured, not assumed. The delay is
+set where the clicks coincide and the next step checks it the same way,
+until it is within 1 ms. With more than two speakers the rest are muted while
+a pair is worked on, and at the end all of them play together to confirm one
+click per beat.
+
+The slow beat is what lets a Bluetooth bridge 700 ms behind be measured at
+all: offsets up to ±1.2 s are unambiguous. The solo-round calibration repeats
+every 1.3 s, so it could not tell 700 ms late from 600 ms early.
 
 Pick the steadiest speaker as the reference: the one whose latency does not
 wander between sessions, typically a wired one rather than Bluetooth. Every
-pass is measured against it, so its stability is what the whole alignment
+step is measured against it, so its stability is what the whole alignment
 rests on. Music Assistant's `sync_adjust` moves the others either way within
 ±500 ms; only an advance-only setting (Sendspin's `static_delay_ms`) cannot
 delay a speaker that is faster than the reference. The report names any
@@ -346,7 +353,7 @@ repository's archive at the ref named by `SPEAKER_SYNC_REF` in
 
 ## Status
 
-Complete and covered by 242 tests that need no hardware: Music Assistant sits
+Complete and covered by 252 tests that need no hardware: Music Assistant sits
 behind a narrow port, and a simulated room renders audio the detector
 genuinely has to measure.
 

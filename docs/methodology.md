@@ -50,33 +50,39 @@ division lacks:
   reading coarser.
 - One speaker's reflections can never land on another speaker's slot.
 
-### And "play together, then slowly pull them into line"?
+### And "play together, then pull them into line"?
 
-Played *together*, a closed loop cannot tell which speaker is which: to know
-which way to move a delay it has to separate the arrivals, which is the solo
-measurement again. So the loop the calibrator offers keeps the solo rounds
-and closes around them instead: **Calibrate to the reference** measures
-every speaker against one chosen speaker, writes the difference, and
-measures again, until each is within 1 ms (`speaker_sync.calibration.reference`).
+That is **Calibrate to the reference** (`speaker_sync.calibration.reference`),
+and it works, with one condition: two speakers at a time. The reference and
+one other speaker play a beat together; each beat the microphone hears two
+clicks (envelope peaks of the whitened correlation, grouped so that a sound
+and its reflections within 25 ms count as one click, the direct sound taken
+as the first peak within half the click's height). Their gap is the offset,
+up to sign.
 
-What that buys over measure-once-write-once is robustness to the *write*, not
-to the measurement. The one-shot solver assumes a write of N ms moves the
-arrival by N ms. When a player does not honour that — a different scale, a
-resync onto a slightly different buffer position, a direction nobody
-documented — one shot leaves the difference behind and verification can
-only report it. The loop reads each speaker's actual response off the change
-between two passes (the reference is the yardstick in both, so nothing else
-enters), uses it for the next step, and stops writing to a speaker that did
-not move at all.
+The sign — whose click is whose — comes from moving the speaker: each step
+records the pair with its delay at two settings 200 ms apart. Of the four
+ways to orient the two gaps, two pairs are mirror images that lead to the
+same delay to write, and of the remaining two only one has the speaker
+moving by about the 200 ms that were written. That reading gives the offset
+at the current delay and the actual movement per millisecond, and the delay
+is set where the offset vanishes. The next step measures again at ±100 ms
+around it, which also keeps the two clicks 100 ms apart — clear of each
+other's reflections — exactly when they are closest to aligned.
 
-The cost is time: a pass for three speakers is about 26 s plus the
-6.5 s all-together round, and an exact 1:1 setting needs two passes, the
-second only confirming. Writes are batched once per pass, because each one
-may make the player reload.
+The beat is 2.5 s, because a gap is only unambiguous within half a beat.
+The solo calibration's 1.3 s grid cannot tell a speaker 700 ms late from one
+600 ms early, which is what a Sendspin Bluetooth bridge measured on live
+hardware, and the run wrote nonsense from it.
 
-As for the phone: every offset is a difference between two speakers inside
-one unbroken recording, so the microphone's own input latency is common to
-both and cancels — in this mode and in the one-shot one alike.
+What it costs: two recordings of six beats (15 s) per step, usually two
+steps per speaker, plus one all-together recording at the end. What it gives
+over the one-shot solo calibration: robustness to a delay setting that does
+not do exactly what it is told, and no dependence on mute timing or on a time
+base across rounds.
+
+As for the phone: every gap is between two clicks in the same beat of the
+same recording, so the microphone's input latency and clock drift cancel.
 
 ## The test signal
 

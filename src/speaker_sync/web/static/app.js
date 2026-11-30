@@ -123,16 +123,18 @@ const STRINGS = {
     no_microphone: 'No access to the microphone: ',
     reference_label: 'Reference speaker',
     run_reference: 'Calibrate to the reference',
-    run_reference_note: '“Calibrate to the reference” leaves the reference speaker alone and'
-      + ' pulls every other one onto it: measure each speaker against the reference, move'
-      + ' its delay by the difference, measure again — until all are within 1 ms, up to'
-      + ' five passes. The phone\'s own latency cancels, because every speaker is compared'
-      + ' with the reference in the same recording. Pick the steadiest speaker as the'
-      + ' reference — the one whose latency does not wander, typically a wired one.'
-      + ' The others can be moved either way within ±500 ms; only a setting that can'
-      + ' just advance (Sendspin) cannot catch up with a reference slower than it.',
-    reference_pass: (v) => `Pass ${v.iteration} of up to ${v.passes}…`,
-    reference_offsets: (v) => `Pass ${v.iteration}: furthest speaker ${v.worst} ms from the reference.`,
+    run_reference_note: '“Calibrate to the reference” works like setting delays by ear with a'
+      + ' metronome: the reference and one other speaker click together every 2.5 s, the'
+      + ' microphone hears two clicks, and the other speaker\'s delay is moved until they'
+      + ' become one. To tell whose click is whose, its delay is set twice, 200 ms apart,'
+      + ' and the click that moves is its. The reference is never touched. With more'
+      + ' speakers they take turns pairing with the reference; at the end all click together.'
+      + ' Pick the steadiest speaker as the reference — the one whose latency does not'
+      + ' wander, typically a wired one.',
+    reference_beats: (v) => v.player_id === '*'
+      ? 'All speakers together: checking for one click…'
+      : `${v.name} with the reference: step ${v.step}, take ${v.take} of 2…`,
+    reference_offset: (v) => `${v.name}: ${v.offset} ms from the reference.`,
     reference_result: (v) => `Against “${v.name}”`,
     ms_from_reference: 'ms from the reference, worst speaker',
     reference_pill: 'reference',
@@ -141,7 +143,8 @@ const STRINGS = {
     delay: 'delay',
     out_of_range: 'out of range',
     no_reaction: 'no reaction',
-    by_pass: (v) => `Furthest from the reference, pass by pass: ${v.history} ms.`,
+    by_pass: (v) => `Furthest from the reference, step by step: ${v.history} ms.`,
+    one_click: 'With every speaker playing at once, one click per beat.',
     converged: (v) => `Every speaker is within ${v.tol} ms of the reference.`,
   },
   ru: {
@@ -242,16 +245,17 @@ const STRINGS = {
     no_microphone: 'Нет доступа к микрофону: ',
     reference_label: 'Опорная колонка',
     run_reference: 'Калибровать по опорной',
-    run_reference_note: '«Калибровать по опорной» не трогает опорную колонку и подтягивает к ней'
-      + ' остальные: каждая колонка меряется относительно опорной, её задержка сдвигается на'
-      + ' разницу, и замер повторяется — пока все не окажутся в пределах 1 мс, не больше пяти'
-      + ' проходов. Задержка самого телефона сокращается: каждую колонку сравнивают с опорной'
-      + ' в одной и той же записи. Опорной лучше выбрать самую стабильную колонку — ту, у которой'
-      + ' задержка не плавает, обычно проводную. Остальные двигаются в обе стороны в пределах'
-      + ' ±500 мс; только настройка, которая умеет лишь торопить (Sendspin), не догонит'
-      + ' опорную, если та медленнее её.',
-    reference_pass: (v) => `Проход ${v.iteration} из максимум ${v.passes}…`,
-    reference_offsets: (v) => `Проход ${v.iteration}: дальше всех колонка в ${v.worst} мс от опорной.`,
+    run_reference_note: '«Калибровать по опорной» работает как настройка на слух по метроному:'
+      + ' опорная и ещё одна колонка щёлкают вместе раз в 2,5 с, микрофон слышит два щелчка,'
+      + ' и задержка второй колонки двигается, пока они не сольются в один. Чтобы понять, чей'
+      + ' щелчок чей, её задержку ставят дважды, с разницей 200 мс: сдвинувшийся щелчок — её.'
+      + ' Опорную не трогают. Если колонок больше двух, они по очереди встают в пару с опорной,'
+      + ' а в конце щёлкают все вместе. Опорной лучше выбрать самую стабильную колонку — ту,'
+      + ' у которой задержка не плавает, обычно проводную.',
+    reference_beats: (v) => v.player_id === '*'
+      ? 'Все колонки вместе: проверяю, что щелчок один…'
+      : `${v.name} с опорной: шаг ${v.step}, запись ${v.take} из 2…`,
+    reference_offset: (v) => `${v.name}: ${v.offset} мс от опорной.`,
     reference_result: (v) => `Относительно «${v.name}»`,
     ms_from_reference: 'мс от опорной у худшей колонки',
     reference_pill: 'опорная',
@@ -260,7 +264,8 @@ const STRINGS = {
     delay: 'задержка',
     out_of_range: 'нет диапазона',
     no_reaction: 'не реагирует',
-    by_pass: (v) => `Худшее расхождение с опорной по проходам: ${v.history} мс.`,
+    by_pass: (v) => `Худшее расхождение с опорной по шагам: ${v.history} мс.`,
+    one_click: 'Когда играют все колонки сразу, на каждый удар — один щелчок.',
     converged: (v) => `Все колонки в пределах ${v.tol} мс от опорной.`,
   },
 };
@@ -443,13 +448,19 @@ let passOffset = 0;
 let passSpan = 1;
 
 function onProgress(message) {
-  if (message.stage === 'pass' && message.which === 'reference') {
-    passOffset = (message.iteration - 1) / message.passes;
-    passSpan = 1 / message.passes;
-    setStatus(t('reference_pass', message), 'live');
-  } else if (message.stage === 'offsets') {
-    setStatus(t('reference_offsets', {
-      iteration: message.iteration, worst: message.worst_ms.toFixed(1),
+  if (message.stage === 'beats') {
+    if (message.player_id === '*') {
+      setProgress(0.97);
+    } else {
+      // Speakers in turn; within one, steps of two takes each, usually two steps.
+      const perSpeaker = 1 / message.speakers;
+      const within = Math.min(1, ((message.step - 1) * 2 + message.take) / 4);
+      setProgress(0.95 * perSpeaker * (message.speaker - 1 + within));
+    }
+    setStatus(t('reference_beats', { ...message, name: nameOf(message.player_id) }), 'live');
+  } else if (message.stage === 'offset') {
+    setStatus(t('reference_offset', {
+      name: nameOf(message.player_id), offset: message.offset_ms.toFixed(1),
     }), 'live');
   } else if (message.stage === 'pass') {
     // Two passes either way: measure then prove, or one per track format.
@@ -732,9 +743,7 @@ function showReferenceReport(report) {
   if (report.history_ms.length > 1) {
     notes.push(['', t('by_pass', { history: report.history_ms.join(' → ') })]);
   }
-  if (report.together && report.together.confirmed) {
-    notes.push(['', t('together_ok', { spread: report.together.spread_ms.toFixed(1) })]);
-  }
+  if (report.together_clicks === 1) notes.push(['', t('one_click')]);
   el('notes').innerHTML = notes
     .map(([kind, text]) => `<p class="note ${kind}">${escapeHtml(text)}</p>`)
     .join('');

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+- **Calibrate to the reference** now works like tuning by ear with a metronome: the reference and one other speaker play a beat together, the microphone hears two clicks, and the other speaker's delay is moved until they become one. No solo rounds. Which click is whose is found by setting the delay twice, 200 ms apart, and seeing which click moves.
+- A beat every 2.5 s, so a speaker up to ±1.2 s off (a Bluetooth bridge ~700 ms behind) is measured correctly. 0.2.0 misread such a gap and wrote a wrong delay.
+- With more than two speakers they pair with the reference in turn; at the end all play together and the result says whether one click is heard.
+
 ## 0.2.0
 - **Calibrate to the reference**: pick one speaker as the reference; it is never touched, and every other speaker is measured against it, its delay moved by the difference, and measured again — until all are within 1 ms (up to five passes). Catches a speaker whose delay setting does not move it exactly as far as written, or runs the other way, which a single correction misses.
 - The version is shown at the bottom of the page (and in `/healthz`), so it is plain which code is installed.

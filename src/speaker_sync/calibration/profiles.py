@@ -97,14 +97,13 @@ class Profile:
 
         Stored the same way as any other: each speaker's arrival with its
         delay backed out, so applying it later goes through the same solver.
-        The arrivals are the last pass's offsets from the reference, which is
-        as good an origin as any — only the differences are ever used.
+        The arrivals are the final offsets from the reference, which is as good
+        an origin as any — only the differences are ever used.
         """
         sign = report.observed_sign or report.sign
-        last = report.steps[-1].offsets_ms
         speakers = []
         for speaker in report.speakers:
-            offset = 0.0 if speaker.player_id == report.reference_id else last.get(speaker.player_id)
+            offset = speaker.final_offset_ms
             if offset is None:
                 continue
             own_sign = (1 if speaker.gain > 0 else -1) if speaker.sign_known else sign
@@ -120,8 +119,8 @@ class Profile:
             saved_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             speakers=tuple(speakers),
             sign=sign,
-            spread_before_ms=report.spread_before_ms,
-            spread_after_ms=report.spread_after_ms,
+            spread_before_ms=report.worst_before_ms,
+            spread_after_ms=report.worst_after_ms,
         )
 
     def to_dict(self) -> dict:

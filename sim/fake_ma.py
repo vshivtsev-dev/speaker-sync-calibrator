@@ -273,6 +273,11 @@ class SimulatedRecorder:
 
     async def start(self, signal) -> None:
         self._chirp_count = signal.chirp_count
+        # The track's beat is whatever the session asked for, as with a real
+        # player fetching the URL.
+        self._server.config = RoomConfig(
+            **{**self._server.config.__dict__, "period_seconds": signal.period_seconds}
+        )
         self._server.start_recording()
 
     async def stop(self) -> tuple[np.ndarray, int]:
