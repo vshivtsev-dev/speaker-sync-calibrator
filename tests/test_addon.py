@@ -116,3 +116,15 @@ def test_the_generated_token_survives_a_restart(tmp_path):
 
     assert len(first) >= 32
     assert load_access_token(path) == first
+
+
+def test_the_package_version_is_the_add_on_version():
+    """The page shows the package version, and the add-on installs the
+    repository's code: the two numbers must move together, or the page would
+    name a version Home Assistant does not."""
+    from speaker_sync import __version__
+
+    config = yaml.safe_load((ADDON_DIR / "config.yaml").read_text())
+    pyproject = (ADDON_DIR.parent / "pyproject.toml").read_text()
+    assert __version__ == config["version"]
+    assert f'version = "{__version__}"' in pyproject

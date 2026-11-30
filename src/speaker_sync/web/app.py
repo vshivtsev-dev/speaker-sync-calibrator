@@ -32,7 +32,7 @@ from urllib.parse import urlencode
 import numpy as np
 from aiohttp import WSMsgType, web
 
-from speaker_sync import i18n
+from speaker_sync import __version__, i18n
 from speaker_sync.calibration.profiles import Profile, ProfileStore, apply_profile
 from speaker_sync.calibration.reference import ReferenceReport, calibrate_to_reference
 from speaker_sync.calibration.session import (
@@ -455,6 +455,7 @@ def create_app(state: AppState) -> web.Application:
     script_body = (STATIC_DIR / "app.js").read_bytes()
     script = hashlib.sha256(script_body).hexdigest()[:12]
     page = page.replace('src="static/app.js"', f'src="assets/{script}/app.js"', 1)
+    page = page.replace("{{version}}", __version__)
 
     async def index(_: web.Request) -> web.Response:
         # The page's lang attribute is how the client learns which language
@@ -483,7 +484,11 @@ def create_app(state: AppState) -> web.Application:
         # "ok" even while Music Assistant is unreachable: restarting this
         # process would not bring it any closer, and the page explains why.
         return web.json_response(
-            {"status": "ok", "music_assistant": state.backend is not None}
+            {
+                "status": "ok",
+                "version": __version__,
+                "music_assistant": state.backend is not None,
+            }
         )
 
     async def players(_: web.Request) -> web.Response:

@@ -22,6 +22,7 @@ from sim.fake_ma import (
     VirtualClock,
     mixed_speakers,
 )
+from speaker_sync import __version__
 from speaker_sync.calibration.profiles import ProfileStore
 from speaker_sync.calibration.reference import calibrate_to_reference
 from speaker_sync.calibration.session import SessionConfig, calibrate
@@ -261,7 +262,10 @@ async def test_ui_and_health_are_served(state):
         await client.close()
 
     assert "Speaker Sync Calibrator" in page
-    assert health == {"status": "ok", "music_assistant": True}
+    assert health == {"status": "ok", "version": __version__, "music_assistant": True}
+    # Shown on the page, so it is plain which code is installed.
+    assert f"v{__version__}" in page
+    assert "{{version}}" not in page
     # The recorder must not fall back to MediaRecorder, whose encoder delay
     # would corrupt the very thing being measured.
     assert "AudioWorkletProcessor" in worklet
@@ -741,7 +745,7 @@ async def test_the_page_is_served_before_music_assistant_answers():
         health = await (await client.get("/healthz")).json()
         players = await client.get("/api/players", headers={"Accept-Language": "en"})
 
-        assert health == {"status": "ok", "music_assistant": False}
+        assert health == {"status": "ok", "version": __version__, "music_assistant": False}
         assert players.status == 503
         assert "token rejected." in await players.text()
 
