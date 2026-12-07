@@ -42,6 +42,21 @@ from speaker_sync.web.app import (
 TOKEN = "s3cret-token"
 
 
+def signed(state: AppState, query: str) -> str:
+    """A track path as this app would hand it to Music Assistant: signed."""
+    from urllib.parse import parse_qs
+
+    params = {k: v[0] for k, v in parse_qs(query).items()}
+    cfg = state.session_config
+    signature = state.track_signature(
+        int(params.get("chirps", 20)),
+        int(params.get("rate", cfg.track_sample_rate)),
+        float(params.get("period", cfg.period_seconds)),
+        params.get("kind", "sweep"),
+    )
+    return f"/signal.wav?{query}&sig={signature}"
+
+
 def make_state(**overrides) -> AppState:
     return AppState(
         backend=FakeMusicAssistant(speakers=mixed_speakers(), clock=VirtualClock()),
@@ -75,7 +90,7 @@ async def client_for(app) -> TestClient:
 async def test_track_endpoint_serves_a_real_wav(state):
     client = await client_for(create_app(state))
     try:
-        response = await client.get("/signal.wav?chirps=6")
+        response = await client.get(signed(state, "chirps=6"))
         body = await response.read()
     finally:
         await client.close()
@@ -95,7 +110,7 @@ async def test_track_endpoint_serves_a_real_wav(state):
 async def test_the_track_is_served_at_the_rate_asked_for(state, rate):
     client = await client_for(create_app(state))
     try:
-        body = await (await client.get(f"/signal.wav?chirps=4&rate={rate}")).read()
+        body = await (await client.get(signed(state, f"chirps=4&rate={rate}"))).read()
     finally:
         await client.close()
 
@@ -119,8 +134,8 @@ async def test_the_listening_track_is_a_real_wav_of_clicks(state):
 async def test_track_length_follows_the_requested_chirp_count(state):
     client = await client_for(create_app(state))
     try:
-        short = await (await client.get("/signal.wav?chirps=4")).read()
-        long = await (await client.get("/signal.wav?chirps=12")).read()
+        short = await (await client.get(signed(state, "chirps=4"))).read()
+        long = await (await client.get(signed(state, "chirps=12"))).read()
     finally:
         await client.close()
 
@@ -142,8 +157,8 @@ async def test_cached_track_is_exactly_a_fresh_render(state):
     )
     client = await client_for(create_app(state))
     try:
-        first = await (await client.get("/signal.wav?chirps=6")).read()
-        second = await (await client.get("/signal.wav?chirps=6")).read()
+        first = await (await client.get(signed(state, "chirps=6"))).read()
+        second = await (await client.get(signed(state, "chirps=6"))).read()
     finally:
         await client.close()
 
@@ -178,9 +193,36 @@ async def test_signal_url_points_at_the_configured_address(state):
     uses, so it comes from configuration rather than from the request."""
     signal = state.session_config.build_signal(20)
 
-    assert (
-        state.signal_url(signal) == "http://speaker-sync:8080/signal.wav?chirps=20&rate=44100&period=1.3"
+    assert state.signal_url(signal) == (
+        "http://speaker-sync:8080/signal.wav?chirps=20&rate=44100&period=1.3&sig="
+        + state.track_signature(20, 44100, 1.3, "sweep")
     )
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["?chirps=300&period=2.5&rate=48000", "?chirps=6&sig=0000", "?chirps=6&rate=48000&sig=x"],
+)
+async def test_a_track_this_app_did_not_sign_is_not_rendered(state, query):
+    """Open to anyone, the route once rendered 491 MB of audio (3.5 GB at the
+    peak) for a single request."""
+    client = await client_for(create_app(state))
+    try:
+        response = await client.get("/signal.wav" + query)
+    finally:
+        await client.close()
+
+    assert response.status == 403
+
+
+async def test_a_track_longer_than_any_calibration_is_refused_even_signed(state):
+    client = await client_for(create_app(state))
+    try:
+        response = await client.get(signed(state, "chirps=512&period=5"))
+    finally:
+        await client.close()
+
+    assert response.status == 400
 
 
 # ------------------------------------------------------------------- the app
@@ -578,7 +620,7 @@ async def test_track_and_health_stay_open_for_their_own_clients(guarded):
     a pure function of its query with nothing of the system in it."""
     client = await client_for(create_app(guarded))
     try:
-        assert (await client.get("/signal.wav?chirps=4")).status == 200
+        assert (await client.get(signed(guarded, "chirps=4"))).status == 200
         assert (await client.get("/listen.wav")).status == 200
         assert (await client.get("/healthz")).status == 200
     finally:
@@ -893,5 +935,5 @@ async def test_the_closing_ticks_are_served_as_a_click_track(state):
     finally:
         await client.close()
 
-    assert url.endswith("&period=1&kind=click")
+    assert "&period=1&kind=click&sig=" in url
     assert body == to_wav_bytes(signal.samples, signal.sample_rate)

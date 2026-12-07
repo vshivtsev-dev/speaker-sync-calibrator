@@ -8,10 +8,11 @@ past.
 
 Two routes stay deliberately unauthenticated, and both have a reason:
 
-* ``/signal.wav`` is fetched by Music Assistant itself, and its announcement
-  command takes a bare URL — a token there would leak into MA's logs and
-  queue. The route is a pure function of its query parameters, with no side
-  effects and nothing about the system in its response.
+* ``/signal.wav`` is fetched by Music Assistant itself, which takes a bare
+  URL — a token there would leak into MA's logs and queue. The route is a
+  pure function of its query parameters, with no side effects and nothing
+  about the system in its response, and it only renders URLs this process
+  signed, so nobody else can make it render a gigabyte of audio.
 * ``/healthz`` is for the container and proxy health checks.
 """
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import secrets
@@ -64,6 +66,10 @@ MIN_PERIOD_SECONDS = 1.0
 MAX_PERIOD_SECONDS = 5.0
 """Beat lengths the track route will render: the solo calibration's 1.3 s and
 the reference calibration's slower metronome, with room either side."""
+
+MAX_TRACK_SECONDS = 900.0
+"""Longest track the route renders, as a second line of defence behind the
+signature. Forty chirps a round for a dozen speakers still fits."""
 
 
 @lru_cache(maxsize=8)
@@ -254,12 +260,30 @@ class AppState:
             ru="Подключение к Music Assistant …",
         )
 
+    track_key: bytes = field(default_factory=lambda: secrets.token_bytes(16))
+    """Signs the track URLs this process hands to Music Assistant.
+
+    The track route has to stay free of the access token (Music Assistant
+    fetches a bare URL), but rendering what anyone asks for let one request
+    allocate gigabytes. Only URLs carrying this signature are rendered. A
+    fresh key per process is enough: a URL is fetched within seconds of being
+    made."""
+
+    def track_signature(self, chirps: int, rate: int, period: float, kind: str) -> str:
+        message = f"{chirps}|{rate}|{period:g}|{kind}".encode()
+        return hmac.new(self.track_key, message, hashlib.sha256).hexdigest()[:20]
+
     def signal_url(self, signal: TestSignal) -> str:
+        kind = "click" if signal.kind == "click" else "sweep"
+        signature = self.track_signature(
+            signal.chirp_count, signal.sample_rate, signal.period_seconds, kind
+        )
         return (
             f"{self.audio_base_url}/signal.wav"
             f"?chirps={signal.chirp_count}&rate={signal.sample_rate}"
             f"&period={signal.period_seconds:g}"
-            + ("&kind=click" if signal.kind == "click" else "")
+            + ("&kind=click" if kind == "click" else "")
+            + f"&sig={signature}"
         )
 
     @property
@@ -606,16 +630,27 @@ def create_app(state: AppState) -> web.Application:
         if kind not in ("sweep", "click"):
             raise web.HTTPBadRequest(reason="kind must be sweep or click")
 
+        if chirps * period > MAX_TRACK_SECONDS:
+            raise web.HTTPBadRequest(reason="track too long")
+
+        expected = state.track_signature(chirps, rate, period, kind)
+        if not hmac.compare_digest(request.query.get("sig", ""), expected):
+            raise web.HTTPForbidden(reason="unsigned track request")
+
+        # Rendered off the event loop: a long track takes numpy a second or
+        # two, and the loop is what times the mutes of a running measurement.
+        body = await asyncio.to_thread(
+            track_wav,
+            chirps,
+            period,
+            cfg.chirp_seconds,
+            cfg.f_start,
+            cfg.f_end,
+            rate,
+            kind,
+        )
         return web.Response(
-            body=track_wav(
-                chirps,
-                period,
-                cfg.chirp_seconds,
-                cfg.f_start,
-                cfg.f_end,
-                rate,
-                kind,
-            ),
+            body=body,
             content_type="audio/wav",
             headers={"Cache-Control": "no-store"},
         )
