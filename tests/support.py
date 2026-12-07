@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sim.virtual_room import Round, RoomConfig, VirtualSpeaker, render_recording
+from sim.virtual_room import RoomConfig, Round, VirtualSpeaker, render_recording
 from speaker_sync.calibration.measure import (
     MeasurementAnalysis,
     RoundPlan,

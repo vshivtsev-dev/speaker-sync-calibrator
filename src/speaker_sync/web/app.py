@@ -25,9 +25,9 @@ import hmac
 import json
 import logging
 import secrets
-from functools import lru_cache
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 

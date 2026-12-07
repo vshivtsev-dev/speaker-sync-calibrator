@@ -12,13 +12,12 @@ milliseconds without any of the timing logic being stubbed out.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from sim.virtual_room import Round, RoomConfig, VirtualSpeaker, render_recording
+from sim.virtual_room import RoomConfig, Round, VirtualSpeaker, render_recording
 from speaker_sync.dsp.signals import exponential_sweep
 from speaker_sync.ma.backend import SENDSPIN_PROVIDER, PlayerInfo
 

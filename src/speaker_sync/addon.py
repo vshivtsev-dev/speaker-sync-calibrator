@@ -146,7 +146,6 @@ def resolve(options: dict, info: AddonInfo, token_file: Path) -> dict[str, str]:
 def music_assistant_connector(env: dict[str, str], info: AddonInfo):
     """Connect to Music Assistant, looking for the add-on again if need be."""
     from speaker_sync.cli import connect_music_assistant
-
     from speaker_sync.web.app import NeedsSetting
 
     token = env["SPEAKER_SYNC_MA_TOKEN"] or None

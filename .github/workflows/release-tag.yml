@@ -1,0 +1,31 @@
+name: release tag
+
+# Tags main as v<version> once a new add-on version lands there. The add-on's
+# Dockerfile installs from that tag, so the code installed is the code the
+# version number names rather than whatever main holds at build time.
+
+on:
+  push:
+    branches: [main]
+    paths: [addon/config.yaml]
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag the version if it is new
+        run: |
+          version=$(sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' addon/config.yaml)
+          test -n "$version"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version already exists"
+          else
+            git tag "v$version"
+            git push origin "v$version"
+          fi

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3
+- **Applying a saved position** now respects each speaker's own delay direction. With a Sendspin speaker it used to write the correction to the wrong speaker, the wrong way.
+- A run that stops half way (phone locked, page closed, a command refused) puts the delays back as they were. After every run, mutes and grouping go back to how you left them. A speaker you had muted stays muted.
+- "Calibrate to the reference" only reports "aligned" when the final position was measured, not just predicted.
+- The test track is only served for addresses the app itself handed to Music Assistant. Before, anyone on the network could make it render gigabytes of audio.
+- The access token is no longer printed in the add-on log. Set your own on the Configuration tab for direct access.
+- Fewer requests to Music Assistant during a measurement, a socket from another site is refused, and the add-on installs the code its version names.
+
 ## 0.2.2
 - The final check of "Calibrate to the reference" is a short tick, like a metronome, once a second on every speaker at once, instead of the sweeps. The result says whether one tick per beat was heard.
 
