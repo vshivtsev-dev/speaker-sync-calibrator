@@ -13,6 +13,7 @@ import io
 import wave
 
 import aiohttp
+import numpy as np
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -645,6 +646,61 @@ async def test_websocket_accepts_the_cookie_from_the_login_redirect(guarded):
         await socket.close()
     finally:
         await client.close()
+
+
+async def test_a_socket_opened_by_another_site_is_refused(guarded):
+    """The login cookie goes with a socket whichever page opens it."""
+    client = await client_for(create_app(guarded))
+    try:
+        await client.get(f"/?token={TOKEN}")
+        with pytest.raises(aiohttp.WSServerHandshakeError) as caught:
+            await client.ws_connect("/ws", headers={"Origin": "https://evil.example"})
+        assert caught.value.status == 403
+
+        own = f"http://{client.server.host}:{client.server.port}"
+        socket = await client.ws_connect("/ws", headers={"Origin": own})
+        await socket.close()
+    finally:
+        await client.close()
+
+
+async def test_the_recorder_keeps_nothing_outside_a_recording_and_caps_what_it_keeps():
+    from speaker_sync.web.app import BrowserRecorder
+
+    class Socket:
+        async def send_json(self, _):
+            pass
+
+    recorder = BrowserRecorder(Socket())
+    frame = np.zeros(4096, dtype=np.float32).tobytes()
+    recorder.feed(frame)  # nothing is being recorded
+    assert recorder._chunks == []
+
+    signal = SessionConfig().build_signal(4)
+    await recorder.start(signal)
+    recorder.feed(frame)
+    recorder.complete("not a rate")
+    with pytest.raises(RuntimeError, match="empty"):
+        await recorder.stop()
+
+    await recorder.start(signal)
+    for _ in range(int(recorder._limit / 4096) + 2):
+        recorder.feed(frame)
+    recorder.complete(48000)
+    with pytest.raises(RuntimeError, match="far more audio"):
+        await recorder.stop()
+
+
+async def test_saving_a_position_with_a_broken_body_is_a_bad_request(state, tmp_path):
+    state = with_store(state, tmp_path)
+    state.last_report = object()  # anything: the body is refused before it is used
+    client = await client_for(create_app(state))
+    try:
+        response = await client.post("/api/profiles", data="{not json")
+    finally:
+        await client.close()
+
+    assert response.status == 400
 
 
 # ----------------------------------------------------------------- profiles
