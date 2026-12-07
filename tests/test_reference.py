@@ -238,3 +238,22 @@ def test_beats_with_one_click_win_when_they_are_the_majority():
     hearing = hear_pair(beats)
     assert hearing.gap_ms is None
     assert not hearing.silent
+
+
+async def test_a_correction_nobody_measured_is_not_reported_as_converged():
+    """With the steps used up, the last offset is a prediction. It used to count
+    towards "converged", which is exactly what a speaker that does not move
+    one-to-one gets wrong."""
+    edifier = VirtualSpeaker("edifier", "Edifier R1280T", 20.0, 2.0, reflections=((6.0, 0.6),))
+    jbl = VirtualSpeaker("jbl", "JBL Charge 5", 720.0, 3.0, reflections=((5.0, 0.7),))
+    server, recorder, clock = make_server(**sendspin([edifier, jbl]))
+
+    report = await calibrate_to_reference(
+        server, recorder, reference_id="edifier", max_steps=1, sleep=clock.sleep
+    )
+
+    jbl_result = next(s for s in report.speakers if s.player_id == "jbl")
+    assert abs(jbl_result.final_offset_ms) <= 1.0  # predicted to be there…
+    assert not jbl_result.confirmed  # …but not measured
+    assert not report.converged
+    assert any("ran out before it was measured" in p for p in report.problems)
