@@ -188,6 +188,13 @@ class FakeMusicAssistant:
             *[m for m in member_ids if m != leader_id and m not in self.ungroupable],
         ]
 
+    async def ungroup(self, player_ids: list[str]) -> None:
+        self.log.append(("ungroup", tuple(player_ids)))
+        if self._group and self._group[0] in player_ids:
+            self._group = []
+        else:
+            self._group = [m for m in self._group if m not in player_ids]
+
     async def play_url(self, player_id: str, url: str) -> None:
         self.log.append(("play", player_id))
         self.played_urls.append(url)

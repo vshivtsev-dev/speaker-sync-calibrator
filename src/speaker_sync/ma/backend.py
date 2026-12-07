@@ -328,6 +328,11 @@ class SelectedSpeakers:
     async def set_group(self, leader_id: str, member_ids: list[str]) -> None:
         await self.inner.set_group(leader_id, member_ids)
 
+    async def ungroup(self, player_ids: list[str]) -> None:
+        ungroup = getattr(self.inner, "ungroup", None)
+        if ungroup is not None:
+            await ungroup(player_ids)
+
     async def play_url(self, player_id: str, url: str) -> None:
         await self.inner.play_url(player_id, url)
 
@@ -348,6 +353,10 @@ class SpeakerBackend(Protocol):
         """Mute or unmute. Must take effect without reloading the player."""
 
     async def set_group(self, leader_id: str, member_ids: list[str]) -> None: ...
+
+    # Optional: ``async def ungroup(self, player_ids: list[str]) -> None``,
+    # used only to put grouping back after a job. A backend without it simply
+    # leaves the measurement's group in place.
 
     async def play_url(self, player_id: str, url: str) -> None: ...
 

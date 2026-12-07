@@ -35,6 +35,7 @@ from aiohttp import WSMsgType, web
 from speaker_sync import __version__, i18n
 from speaker_sync.calibration.profiles import Profile, ProfileStore, apply_profile
 from speaker_sync.calibration.reference import ReferenceReport, calibrate_to_reference
+from speaker_sync.calibration.restore import preserving
 from speaker_sync.calibration.session import (
     AlignmentCheck,
     CalibrationReport,
@@ -803,7 +804,6 @@ async def _run_job(
         return
 
     state.busy = True
-    progress = outbox.put_nowait
     try:
         # One view of the speakers for the whole job, switches already applied.
         speakers = state.speakers
@@ -812,78 +812,94 @@ async def _run_job(
             outbox.put_nowait({"type": "listening"})
             return
 
-        if kind == "check":
-            check = await check_alignment(
-                speakers,
-                recorder,
-                config=state.session_config,
-                signal_url=state.signal_url,
-                progress=lambda event: progress({"type": "progress", **event}),
-            )
-            outbox.put_nowait({"type": "check", **describe_check(check)})
-            return
-
-        if kind == "probe_sign":
-            check = await determine_sign(
-                speakers,
-                recorder,
-                config=state.session_config,
-                signal_url=state.signal_url,
-            )
-            state.remember_sign(check.sign, check.conclusive)
-            outbox.put_nowait(
-                {
-                    "type": "sign",
-                    "sign": check.sign,
-                    "conclusive": check.conclusive,
-                    "detail": check.detail,
-                    "observed_ms": round(check.observed_ms, 1),
-                }
-            )
-            return
-
-        if kind == "calibrate_reference":
-            if not reference_id:
-                raise ValueError(
-                    say(
-                        en="choose the reference speaker first",
-                        ru="сначала выберите опорную колонку",
-                    )
-                )
-            aligned = await calibrate_to_reference(
-                speakers,
-                recorder,
-                reference_id=reference_id,
-                config=state.session_config,
-                signal_url=state.signal_url,
-                sign=state.sign,
-                progress=lambda event: progress({"type": "progress", **event}),
-            )
-            state.last_report = aligned
-            if aligned.observed_sign is not None:
-                state.remember_sign(aligned.observed_sign, checked=True)
-            outbox.put_nowait({"type": "reference_report", **describe_reference(aligned)})
-            return
-
-        report = await calibrate(
-            speakers,
-            recorder,
-            config=state.session_config,
-            signal_url=state.signal_url,
-            sign=state.sign,
-            progress=lambda event: progress({"type": "progress", **event}),
-        )
-        state.last_report = report
-        # A run that saw which way the corrections moved has established the
-        # convention as firmly as the dedicated probe would have, and for free.
-        if report.observed_sign is not None:
-            state.remember_sign(report.observed_sign, checked=True)
-        outbox.put_nowait({"type": "report", **describe(report)})
+        # Mutes and grouping go back to how the user left them whatever
+        # happens, and so do the delays if the job does not finish.
+        async with preserving(speakers):
+            await _measure(kind, state, speakers, recorder, outbox, reference_id=reference_id)
     except Exception as error:  # surfaced to the user rather than swallowed
         logger.exception("calibration failed")
         outbox.put_nowait({"type": "error", "message": str(error)})
     finally:
         state.busy = False
+
+
+async def _measure(
+    kind: str,
+    state: AppState,
+    speakers: SpeakerBackend,
+    recorder: BrowserRecorder,
+    outbox: "asyncio.Queue[dict]",
+    *,
+    reference_id: str | None,
+) -> None:
+    progress = outbox.put_nowait
+    if kind == "check":
+        check = await check_alignment(
+            speakers,
+            recorder,
+            config=state.session_config,
+            signal_url=state.signal_url,
+            progress=lambda event: progress({"type": "progress", **event}),
+        )
+        outbox.put_nowait({"type": "check", **describe_check(check)})
+        return
+
+    if kind == "probe_sign":
+        check = await determine_sign(
+            speakers,
+            recorder,
+            config=state.session_config,
+            signal_url=state.signal_url,
+        )
+        state.remember_sign(check.sign, check.conclusive)
+        outbox.put_nowait(
+            {
+                "type": "sign",
+                "sign": check.sign,
+                "conclusive": check.conclusive,
+                "detail": check.detail,
+                "observed_ms": round(check.observed_ms, 1),
+            }
+        )
+        return
+
+    if kind == "calibrate_reference":
+        if not reference_id:
+            raise ValueError(
+                say(
+                    en="choose the reference speaker first",
+                    ru="сначала выберите опорную колонку",
+                )
+            )
+        aligned = await calibrate_to_reference(
+            speakers,
+            recorder,
+            reference_id=reference_id,
+            config=state.session_config,
+            signal_url=state.signal_url,
+            sign=state.sign,
+            progress=lambda event: progress({"type": "progress", **event}),
+        )
+        state.last_report = aligned
+        if aligned.observed_sign is not None:
+            state.remember_sign(aligned.observed_sign, checked=True)
+        outbox.put_nowait({"type": "reference_report", **describe_reference(aligned)})
+        return
+
+    report = await calibrate(
+        speakers,
+        recorder,
+        config=state.session_config,
+        signal_url=state.signal_url,
+        sign=state.sign,
+        progress=lambda event: progress({"type": "progress", **event}),
+    )
+    state.last_report = report
+    # A run that saw which way the corrections moved has established the
+    # convention as firmly as the dedicated probe would have, and for free.
+    if report.observed_sign is not None:
+        state.remember_sign(report.observed_sign, checked=True)
+    outbox.put_nowait({"type": "report", **describe(report)})
 
 
 def describe_check(check: AlignmentCheck) -> dict:

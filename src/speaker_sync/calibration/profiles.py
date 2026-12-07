@@ -48,19 +48,29 @@ class ProfileSpeaker:
     intrinsic_ms: float
     """Arrival time with any correction of the day removed."""
 
+    sign: int | None = None
+    """The direction this speaker's delay ran when the intrinsic was backed
+    out, when it had one of its own (a Sendspin delay advances, whatever the
+    profile-wide sign says). ``None`` means the profile's sign applies."""
+
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "player_id": self.player_id,
             "name": self.name,
             "intrinsic_ms": round(self.intrinsic_ms, 3),
         }
+        if self.sign is not None:
+            payload["sign"] = self.sign
+        return payload
 
     @classmethod
     def from_dict(cls, payload: dict) -> "ProfileSpeaker":
+        sign = payload.get("sign")
         return cls(
             player_id=str(payload["player_id"]),
             name=str(payload.get("name") or payload["player_id"]),
             intrinsic_ms=float(payload["intrinsic_ms"]),
+            sign=sign if sign in (1, -1) else None,
         )
 
 
@@ -83,6 +93,7 @@ class Profile:
                     player_id=correction.player_id,
                     name=correction.name,
                     intrinsic_ms=correction.intrinsic_ms,
+                    sign=correction.sign,
                 )
                 for correction in report.solution.corrections
             ),
@@ -112,6 +123,7 @@ class Profile:
                     player_id=speaker.player_id,
                     name=speaker.name,
                     intrinsic_ms=offset - own_sign * speaker.final_adjust_ms,
+                    sign=own_sign if speaker.sign_known else None,
                 )
             )
         return cls(
@@ -352,6 +364,13 @@ async def apply_profile(backend: SpeakerBackend, profile: Profile) -> ApplyOutco
     present = {p.player_id: p for p in await backend.list_players() if p.is_calibratable}
     stored = {speaker.player_id: speaker for speaker in profile.speakers}
 
+    def direction(player_id: str) -> int:
+        # The speaker's own direction wins, exactly as in a live calibration:
+        # a Sendspin delay advances whatever the profile-wide sign says, and
+        # solving it with the wrong one writes the correction to the wrong
+        # speaker, the wrong way.
+        return present[player_id].delay_sign or stored[player_id].sign or profile.sign
+
     measurements = [
         PlayerMeasurement(
             player_id=player_id,
@@ -359,9 +378,11 @@ async def apply_profile(backend: SpeakerBackend, profile: Profile) -> ApplyOutco
             # Describe the speaker as it would measure right now: its intrinsic
             # latency plus whatever correction is on it. The solver removes the
             # correction again, recovering the stored value exactly.
-            measured_ms=speaker.intrinsic_ms + profile.sign * present[player_id].sync_adjust_ms,
+            measured_ms=speaker.intrinsic_ms
+            + direction(player_id) * present[player_id].sync_adjust_ms,
             current_adjust_ms=present[player_id].sync_adjust_ms,
             delay_range_ms=present[player_id].delay_range_ms,
+            sign=direction(player_id),
         )
         for player_id, speaker in stored.items()
         if player_id in present

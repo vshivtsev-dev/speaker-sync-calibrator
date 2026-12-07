@@ -28,6 +28,7 @@ click of one beat being mistaken for the next one's.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
@@ -457,9 +458,15 @@ async def calibrate_to_reference(
         try:
             await backend.play_url(reference_id, _resolve_url(signal_url, track))
             await sleep(track.chirp_count * track.period_seconds + cfg.settle_seconds)
-        finally:
-            await backend.stop(reference_id)
-            recording, rate = await recorder.stop()
+        except BaseException:
+            # Tidy up without letting a second failure hide the first one.
+            with contextlib.suppress(Exception):
+                await backend.stop(reference_id)
+            with contextlib.suppress(Exception):
+                await recorder.stop()
+            raise
+        await backend.stop(reference_id)
+        recording, rate = await recorder.stop()
         return hear_clicks(recording, rate, track)
 
     try:
@@ -568,7 +575,8 @@ async def calibrate_to_reference(
         together = count_clicks(await listen(ids, {"player_id": "*"}, ticks))
     finally:
         for pid in ids:
-            await backend.set_muted(pid, False)
+            with contextlib.suppress(Exception):
+                await backend.set_muted(pid, False)
 
     converged = all(
         s.final_offset_ms is not None and abs(s.final_offset_ms) <= tolerance_ms

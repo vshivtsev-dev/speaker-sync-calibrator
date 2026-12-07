@@ -303,6 +303,9 @@ class MusicAssistantBackend:
             leader_id, [m for m in member_ids if m != leader_id]
         )
 
+    async def ungroup(self, player_ids: list[str]) -> None:
+        await self._client.players.ungroup_many(list(player_ids))
+
     async def play_url(self, player_id: str, url: str) -> None:
         # Ordinary queue playback, which is what carries the stream to the
         # whole sync group and leaves mute and volume meaning what they say.
