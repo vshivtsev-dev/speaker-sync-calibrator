@@ -720,3 +720,25 @@ async def test_close_stops_the_listener(monkeypatch):
     await adapter.close()
 
     assert adapter._listener.done()
+
+
+async def test_polling_the_players_does_not_reread_every_setting(backend):
+    """A measurement polls twice a second while mutes take effect; each poll
+    used to cost one settings request per player."""
+    adapter, client = backend
+
+    await adapter.list_players()
+    await adapter.list_players()
+    await adapter.list_players()
+
+    assert [c[0] for c in client.commands] == ["config/players/get_entries"] * 2
+
+
+async def test_a_write_is_seen_by_the_next_listing(backend):
+    adapter, client = backend
+    await adapter.list_players()
+
+    await adapter.set_sync_adjust("esp32", 42)
+    players = {p.player_id: p for p in await adapter.list_players()}
+
+    assert players["esp32"].sync_adjust_ms == 42
