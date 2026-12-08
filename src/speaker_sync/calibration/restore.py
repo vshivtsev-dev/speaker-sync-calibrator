@@ -36,6 +36,9 @@ class PriorState:
     solo: frozenset[str]
     """Speakers that were in no group of more than one, so should be again."""
 
+    unknown_delays: frozenset[str] = frozenset()
+    """Speakers whose delay the server does not record, so cannot be put back."""
+
     @classmethod
     def of(cls, players: Sequence[PlayerInfo]) -> "PriorState":
         grouped: set[str] = set()
@@ -44,7 +47,13 @@ class PriorState:
                 grouped.update(player.group_members)
         touchable = [p for p in players if p.is_calibratable]
         return cls(
-            delays={p.player_id: p.sync_adjust_ms for p in touchable},
+            # Only delays the server actually holds. An unsaved one reads as 0
+            # while the speaker may be running something else entirely, and
+            # "restoring" 0 would overwrite the user's real setting.
+            delays={p.player_id: p.sync_adjust_ms for p in touchable if p.sync_adjust_stored},
+            unknown_delays=frozenset(
+                p.player_id for p in touchable if not p.sync_adjust_stored
+            ),
             # An unreported state is taken as "not muted": that is what every
             # measurement has always left behind, so it is no worse.
             muted={p.player_id: bool(p.muted) for p in touchable},
@@ -110,6 +119,11 @@ async def preserving(
         failed = await restore_delays(backend, prior)
         if failed:
             logger.error("delays left unrestored after a failed run: %s", failed)
+        if prior.unknown_delays:
+            logger.warning(
+                "no stored delay to restore for %s; left as the failed run set it",
+                sorted(prior.unknown_delays),
+            )
         raise
     finally:
         await restore_mutes(backend, prior)

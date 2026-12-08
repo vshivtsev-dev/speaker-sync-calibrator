@@ -115,3 +115,29 @@ async def test_an_interrupted_calibration_puts_every_delay_back():
             await calibrate(server, recorder, sleep=clock.sleep)
 
     assert adjust_of(server) == {"esp32": 0, "avr": 0, "bt": 0}
+
+
+async def test_a_delay_the_server_does_not_record_is_never_restored_to_zero():
+    """An unsaved delay reads as 0 while the speaker runs, say, 772 ms. Writing
+    0 back after a failure would wipe the user's real setting."""
+    from speaker_sync.calibration.restore import PriorState, restore_delays
+    from speaker_sync.ma.backend import PlayerInfo
+
+    class Backend:
+        writes: list = []
+
+        async def list_players(self):
+            return [PlayerInfo("jbl", "JBL", "sendspin", sync_adjust_ms=672)]
+
+        async def set_sync_adjust(self, player_id, value):
+            self.writes.append((player_id, value))
+
+    prior = PriorState.of(
+        [PlayerInfo("jbl", "JBL", "sendspin", sync_adjust_ms=0, sync_adjust_stored=False)]
+    )
+    backend = Backend()
+
+    await restore_delays(backend, prior)
+
+    assert backend.writes == []
+    assert prior.unknown_delays == frozenset({"jbl"})

@@ -742,3 +742,21 @@ async def test_a_write_is_seen_by_the_next_listing(backend):
     players = {p.player_id: p for p in await adapter.list_players()}
 
     assert players["esp32"].sync_adjust_ms == 42
+
+
+async def test_a_delay_never_saved_is_reported_as_not_stored():
+    """Music Assistant 2.10 leaves a Sendspin delay set from its slider out of
+    the config: the entry reads empty while the speaker runs something else."""
+    client = FakeClient(
+        [FakePlayer("jbl", "JBL"), FakePlayer("edifier", "Edifier")],
+        entries={
+            "jbl": [delay_entry(value=None)],
+            "edifier": [delay_entry(value=40)],
+        },
+    )
+
+    players = {p.player_id: p for p in await MusicAssistantBackend(client).list_players()}
+
+    assert players["jbl"].sync_adjust_ms == 0
+    assert not players["jbl"].sync_adjust_stored
+    assert players["edifier"].sync_adjust_stored

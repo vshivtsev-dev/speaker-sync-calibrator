@@ -247,6 +247,8 @@ class MusicAssistantBackend:
                     group_members=tuple(getattr(player, "group_members", ()) or ()),
                     can_group_with=tuple(getattr(player, "can_group_with", ()) or ()),
                     sync_adjust_ms=_current_value(delay),
+                    sync_adjust_stored=delay is not None
+                    and getattr(delay, "value", None) is not None,
                     sync_adjust_key=delay.key if delay is not None else None,
                     delay_protocol=_delay_protocol(player, delay),
                     delay_range_ms=_delay_range(delay),
