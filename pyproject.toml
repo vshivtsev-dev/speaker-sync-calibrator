@@ -4,22 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "speaker-sync"
-version = "0.2.2"
+version = "0.2.3"
 description = "Acoustic latency calibration for Music Assistant / Sendspin multi-room speakers"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 
 dependencies = [
-    "numpy>=1.26",
-    "scipy>=1.11",
-    "aiohttp>=3.9",
+    # Upper bounds at the next major: a new major is a deliberate upgrade,
+    # not something an add-on rebuild should pick up on its own.
+    "numpy>=1.26,<3",
+    "scipy>=1.11,<2",
+    "aiohttp>=3.9,<4",
 ]
 
 [project.optional-dependencies]
 # The Music Assistant client is only needed to talk to a real server; the DSP
 # core, the solver and the whole synthetic test suite run without it.
-ma = ["music-assistant-client>=1.0"]
+ma = ["music-assistant-client>=1.0,<2"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "pyyaml>=6.0"]
 
 [project.scripts]
@@ -34,7 +36,12 @@ speaker_sync = ["web/static/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+# Pinned so a new ruff release does not change what CI enforces.
+select = ["E4", "E7", "E9", "F", "I", "B"]

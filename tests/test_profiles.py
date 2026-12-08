@@ -269,3 +269,49 @@ async def test_a_profile_for_speakers_that_are_all_gone_is_refused():
 
     with pytest.raises(ValueError, match="available"):
         await apply_profile(server, stranger)
+
+
+async def test_a_sendspin_position_saved_from_the_reference_run_is_reapplied_as_it_was():
+    """The live setup: a wired reference and a JBL ~700 ms behind on a Sendspin
+    bridge. Sendspin's delay advances a speaker, so applying the saved
+    position with the profile-wide sign once wrote 703 ms to the reference and
+    left the JBL at zero."""
+    from dataclasses import replace
+
+    from sim.virtual_room import VirtualSpeaker
+    from speaker_sync.calibration.reference import calibrate_to_reference
+
+    edifier = VirtualSpeaker("edifier", "Edifier", 20.0, 2.0, reflections=((6.0, 0.6),))
+    jbl = VirtualSpeaker("jbl", "JBL", 720.0, 3.0, reflections=((5.0, 0.7),))
+    clock = VirtualClock()
+    server = FakeMusicAssistant(
+        speakers=[replace(edifier, sign=-1), replace(jbl, sign=-1)],
+        clock=clock,
+        config=RoomConfig(snr_db=30.0),
+        delay_range_ms=(0, 5000),
+        delay_key="sendspin_static_delay",
+    )
+    report = await calibrate_to_reference(
+        server, SimulatedRecorder(server), reference_id="edifier", sleep=clock.sleep
+    )
+    calibrated = adjust_of(server)
+    profile = Profile.from_reference("диван", report)
+
+    await server.set_sync_adjust("jbl", 0)
+    await apply_profile(server, profile)
+
+    assert adjust_of(server) == calibrated
+
+
+async def test_a_speakers_own_direction_survives_the_round_trip_through_the_file(tmp_path):
+    store = ProfileStore.open(tmp_path)
+    profile = Profile(
+        name="диван",
+        saved_at="",
+        speakers=(ProfileSpeaker("jbl", "JBL", 700.0, sign=-1), ProfileSpeaker("a", "A", 0.0)),
+    )
+    store.save(profile)
+
+    loaded = ProfileStore.open(tmp_path).get("диван")
+
+    assert [s.sign for s in loaded.speakers] == [-1, None]

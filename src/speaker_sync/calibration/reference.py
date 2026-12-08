@@ -28,6 +28,7 @@ click of one beat being mistaken for the next one's.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
@@ -315,6 +316,10 @@ class ReferenceSpeaker:
     history_ms: tuple[float, ...] = ()
     """The offset measured at each step, before that step's correction."""
 
+    confirmed: bool = False
+    """Whether ``final_offset_ms`` was measured within tolerance, rather than
+    predicted from the last step's correction."""
+
 
 @dataclass(frozen=True)
 class ReferenceReport:
@@ -457,9 +462,15 @@ async def calibrate_to_reference(
         try:
             await backend.play_url(reference_id, _resolve_url(signal_url, track))
             await sleep(track.chirp_count * track.period_seconds + cfg.settle_seconds)
-        finally:
-            await backend.stop(reference_id)
-            recording, rate = await recorder.stop()
+        except BaseException:
+            # Tidy up without letting a second failure hide the first one.
+            with contextlib.suppress(Exception):
+                await backend.stop(reference_id)
+            with contextlib.suppress(Exception):
+                await recorder.stop()
+            raise
+        await backend.stop(reference_id)
+        recording, rate = await recorder.stop()
         return hear_clicks(recording, rate, track)
 
     try:
@@ -555,6 +566,7 @@ async def calibrate_to_reference(
                     unresponsive=unresponsive,
                     sign_known=player.delay_sign is not None,
                     history_ms=tuple(history),
+                    confirmed=converged,
                 )
             )
 
@@ -568,12 +580,13 @@ async def calibrate_to_reference(
         together = count_clicks(await listen(ids, {"player_id": "*"}, ticks))
     finally:
         for pid in ids:
-            await backend.set_muted(pid, False)
+            with contextlib.suppress(Exception):
+                await backend.set_muted(pid, False)
 
-    converged = all(
-        s.final_offset_ms is not None and abs(s.final_offset_ms) <= tolerance_ms
-        for s in results[1:]
-    )
+    # Only a measured offset counts. After the last step the offset is a
+    # prediction from that step's correction, which is exactly what a speaker
+    # that does not move one-to-one gets wrong.
+    converged = all(s.confirmed for s in results[1:])
     problems.extend(_explain(results, names[reference_id], tolerance_ms, converged, explained))
     if together is not None and together > 1:
         problems.append(
@@ -664,6 +677,21 @@ def _explain(
                     ru=f"у «{speaker.name}» кончился диапазон задержки на "
                     f"{speaker.final_offset_ms:+.1f} мс от «{reference}»: дальше в эту сторону "
                     "её не сдвинуть.",
+                )
+            )
+        elif (
+            not speaker.confirmed
+            and speaker.final_offset_ms is not None
+            and abs(speaker.final_offset_ms) <= tolerance_ms
+        ):
+            notes.append(
+                say(
+                    en=f"«{speaker.name}»: the last correction should put it within "
+                    f"{tolerance_ms:g} ms of «{reference}», but the steps ran out before it "
+                    "was measured. Check by ear with “Listen to clicks”, or run it again.",
+                    ru=f"«{speaker.name}»: последняя поправка должна свести её с «{reference}» "
+                    f"в пределах {tolerance_ms:g} мс, но шаги кончились раньше, чем это "
+                    "измерили. Проверьте на слух кнопкой «Послушать щелчки» или запустите ещё раз.",
                 )
             )
         elif speaker.learned and abs(abs(speaker.gain) - 1.0) > 0.15:

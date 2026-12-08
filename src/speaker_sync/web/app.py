@@ -8,10 +8,11 @@ past.
 
 Two routes stay deliberately unauthenticated, and both have a reason:
 
-* ``/signal.wav`` is fetched by Music Assistant itself, and its announcement
-  command takes a bare URL — a token there would leak into MA's logs and
-  queue. The route is a pure function of its query parameters, with no side
-  effects and nothing about the system in its response.
+* ``/signal.wav`` is fetched by Music Assistant itself, which takes a bare
+  URL — a token there would leak into MA's logs and queue. The route is a
+  pure function of its query parameters, with no side effects and nothing
+  about the system in its response, and it only renders URLs this process
+  signed, so nobody else can make it render a gigabyte of audio.
 * ``/healthz`` is for the container and proxy health checks.
 """
 
@@ -20,14 +21,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import secrets
-from functools import lru_cache
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import numpy as np
 from aiohttp import WSMsgType, web
@@ -35,6 +37,7 @@ from aiohttp import WSMsgType, web
 from speaker_sync import __version__, i18n
 from speaker_sync.calibration.profiles import Profile, ProfileStore, apply_profile
 from speaker_sync.calibration.reference import ReferenceReport, calibrate_to_reference
+from speaker_sync.calibration.restore import preserving
 from speaker_sync.calibration.session import (
     AlignmentCheck,
     CalibrationReport,
@@ -63,6 +66,10 @@ MIN_PERIOD_SECONDS = 1.0
 MAX_PERIOD_SECONDS = 5.0
 """Beat lengths the track route will render: the solo calibration's 1.3 s and
 the reference calibration's slower metronome, with room either side."""
+
+MAX_TRACK_SECONDS = 900.0
+"""Longest track the route renders, as a second line of defence behind the
+signature. Forty chirps a round for a dozen speakers still fits."""
 
 
 @lru_cache(maxsize=8)
@@ -111,6 +118,11 @@ def click_track_wav() -> bytes:
 RECORDING_TIMEOUT_FLOOR_SECONDS = 30.0
 RECORDING_TIMEOUT_SHARE = 0.5
 """Tail allowance as a fraction of the recording's own length."""
+
+MIN_BROWSER_RATE = 8000
+MAX_BROWSER_RATE = 192000
+RECORDING_SLACK_SECONDS = 30.0
+"""Audio accepted beyond the track's own length before the upload is refused."""
 
 # How many chirps each speaker gets. The floor is the settling guard plus one,
 # so at least one reading survives; the ceiling only keeps a slip of the finger
@@ -253,12 +265,30 @@ class AppState:
             ru="Подключение к Music Assistant …",
         )
 
+    track_key: bytes = field(default_factory=lambda: secrets.token_bytes(16))
+    """Signs the track URLs this process hands to Music Assistant.
+
+    The track route has to stay free of the access token (Music Assistant
+    fetches a bare URL), but rendering what anyone asks for let one request
+    allocate gigabytes. Only URLs carrying this signature are rendered. A
+    fresh key per process is enough: a URL is fetched within seconds of being
+    made."""
+
+    def track_signature(self, chirps: int, rate: int, period: float, kind: str) -> str:
+        message = f"{chirps}|{rate}|{period:g}|{kind}".encode()
+        return hmac.new(self.track_key, message, hashlib.sha256).hexdigest()[:20]
+
     def signal_url(self, signal: TestSignal) -> str:
+        kind = "click" if signal.kind == "click" else "sweep"
+        signature = self.track_signature(
+            signal.chirp_count, signal.sample_rate, signal.period_seconds, kind
+        )
         return (
             f"{self.audio_base_url}/signal.wav"
             f"?chirps={signal.chirp_count}&rate={signal.sample_rate}"
             f"&period={signal.period_seconds:g}"
-            + ("&kind=click" if signal.kind == "click" else "")
+            + ("&kind=click" if kind == "click" else "")
+            + f"&sig={signature}"
         )
 
     @property
@@ -322,6 +352,10 @@ class BrowserRecorder:
         self._sample_rate: int | None = None
         self._complete = asyncio.Event()
         self._timeout = RECORDING_TIMEOUT_FLOOR_SECONDS
+        self._accepting = False
+        self._samples = 0
+        self._limit = 0
+        self._overflow = False
 
     async def start(self, signal: TestSignal) -> None:
         self._chunks.clear()
@@ -331,6 +365,13 @@ class BrowserRecorder:
             RECORDING_TIMEOUT_FLOOR_SECONDS,
             signal.duration_seconds * RECORDING_TIMEOUT_SHARE,
         )
+        # Room for the longest recording this could honestly be, at the
+        # highest rate a browser records at; anything past it is not audio
+        # for this measurement and is not kept.
+        self._samples = 0
+        self._overflow = False
+        self._limit = int((signal.duration_seconds + RECORDING_SLACK_SECONDS) * MAX_BROWSER_RATE)
+        self._accepting = True
         await self._socket.send_json(
             {
                 "type": "record_start",
@@ -351,17 +392,40 @@ class BrowserRecorder:
                 )
             ) from error
 
+        if self._overflow:
+            raise RuntimeError(
+                say(
+                    en="the browser sent far more audio than the measurement lasted",
+                    ru="браузер прислал гораздо больше звука, чем длился замер",
+                )
+            )
         if not self._chunks or not self._sample_rate:
             raise RuntimeError(
                 say(en="the browser returned an empty recording", ru="браузер прислал пустую запись")
             )
-        return np.concatenate(self._chunks), self._sample_rate
+        return np.concatenate(self._chunks).astype(np.float64), self._sample_rate
 
     def feed(self, payload: bytes) -> None:
-        self._chunks.append(np.frombuffer(payload, dtype=np.float32).astype(np.float64))
+        # Frames outside a recording (a late tail, a misbehaving client) are
+        # dropped instead of piling up until the next measurement starts.
+        if not self._accepting or len(payload) % 4:
+            return
+        chunk = np.frombuffer(payload, dtype=np.float32)
+        if self._samples + len(chunk) > self._limit:
+            self._overflow = True
+            return
+        self._samples += len(chunk)
+        self._chunks.append(chunk)
 
-    def complete(self, sample_rate: int) -> None:
-        self._sample_rate = int(sample_rate)
+    def complete(self, sample_rate: object) -> None:
+        if not self._accepting:
+            return
+        try:
+            rate = int(sample_rate)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            rate = 0
+        self._sample_rate = rate if MIN_BROWSER_RATE <= rate <= MAX_BROWSER_RATE else None
+        self._accepting = False
         self._complete.set()
 
 
@@ -563,7 +627,7 @@ def create_app(state: AppState) -> web.Application:
             payload = await request.json()
         except json.JSONDecodeError:
             raise web.HTTPBadRequest(text="Expected JSON.", content_type="text/plain") from None
-        if not isinstance(payload.get("enabled"), bool):
+        if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
             raise web.HTTPBadRequest(
                 text="enabled must be true or false.", content_type="text/plain"
             )
@@ -605,16 +669,27 @@ def create_app(state: AppState) -> web.Application:
         if kind not in ("sweep", "click"):
             raise web.HTTPBadRequest(reason="kind must be sweep or click")
 
+        if chirps * period > MAX_TRACK_SECONDS:
+            raise web.HTTPBadRequest(reason="track too long")
+
+        expected = state.track_signature(chirps, rate, period, kind)
+        if not hmac.compare_digest(request.query.get("sig", ""), expected):
+            raise web.HTTPForbidden(reason="unsigned track request")
+
+        # Rendered off the event loop: a long track takes numpy a second or
+        # two, and the loop is what times the mutes of a running measurement.
+        body = await asyncio.to_thread(
+            track_wav,
+            chirps,
+            period,
+            cfg.chirp_seconds,
+            cfg.f_start,
+            cfg.f_end,
+            rate,
+            kind,
+        )
         return web.Response(
-            body=track_wav(
-                chirps,
-                period,
-                cfg.chirp_seconds,
-                cfg.f_start,
-                cfg.f_end,
-                rate,
-                kind,
-            ),
+            body=body,
             content_type="audio/wav",
             headers={"Cache-Control": "no-store"},
         )
@@ -654,7 +729,12 @@ def create_app(state: AppState) -> web.Application:
                 ),
                 content_type="text/plain",
             )
-        payload = await request.json()
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError:
+            raise web.HTTPBadRequest(text="Expected JSON.", content_type="text/plain") from None
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Expected a JSON object.", content_type="text/plain")
         name = str(payload.get("name", "")).strip()
         if not name:
             raise web.HTTPBadRequest(
@@ -731,8 +811,30 @@ def _describe_profile(profile: Profile) -> dict:
     }
 
 
+def _same_origin(request: web.Request, state: AppState) -> bool:
+    """Whether a socket comes from this app's own page.
+
+    A browser sends the login cookie with a socket opened by *any* page, so
+    without this another site the user visits could start a calibration.
+    Requests without an ``Origin`` (not a browser) and those through the
+    trusted ingress proxy are let through; the token check still applies.
+    """
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    if state.trusted_proxy and request.remote == state.trusted_proxy:
+        return True
+    hosts = {request.host.lower()}
+    forwarded = request.headers.get("X-Forwarded-Host")
+    if forwarded:
+        hosts.add(forwarded.split(",")[0].strip().lower())
+    return urlparse(origin).netloc.lower() in hosts
+
+
 async def _websocket_handler(request: web.Request) -> web.WebSocketResponse:
     state = request.app[STATE]
+    if not _same_origin(request, state):
+        raise web.HTTPForbidden(text="Cross-origin socket refused.", content_type="text/plain")
     socket = web.WebSocketResponse(max_msg_size=64 * 1024 * 1024, heartbeat=20.0)
     await socket.prepare(request)
 
@@ -760,6 +862,8 @@ async def _websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 payload = json.loads(message.data)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(payload, dict):
+                continue
 
             kind = payload.get("type")
             if kind == "recording_done":
@@ -768,7 +872,7 @@ async def _websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 if running is not None and not running.done():
                     outbox.put_nowait({"type": "error", "message": _busy_message()})
                 else:
-                    if isinstance(payload.get("chirps_per_round"), int):
+                    if type(payload.get("chirps_per_round")) is int:
                         state.set_chirps_per_round(payload["chirps_per_round"])
                     reference = payload.get("reference_id")
                     running = asyncio.create_task(
@@ -803,7 +907,6 @@ async def _run_job(
         return
 
     state.busy = True
-    progress = outbox.put_nowait
     try:
         # One view of the speakers for the whole job, switches already applied.
         speakers = state.speakers
@@ -812,78 +915,94 @@ async def _run_job(
             outbox.put_nowait({"type": "listening"})
             return
 
-        if kind == "check":
-            check = await check_alignment(
-                speakers,
-                recorder,
-                config=state.session_config,
-                signal_url=state.signal_url,
-                progress=lambda event: progress({"type": "progress", **event}),
-            )
-            outbox.put_nowait({"type": "check", **describe_check(check)})
-            return
-
-        if kind == "probe_sign":
-            check = await determine_sign(
-                speakers,
-                recorder,
-                config=state.session_config,
-                signal_url=state.signal_url,
-            )
-            state.remember_sign(check.sign, check.conclusive)
-            outbox.put_nowait(
-                {
-                    "type": "sign",
-                    "sign": check.sign,
-                    "conclusive": check.conclusive,
-                    "detail": check.detail,
-                    "observed_ms": round(check.observed_ms, 1),
-                }
-            )
-            return
-
-        if kind == "calibrate_reference":
-            if not reference_id:
-                raise ValueError(
-                    say(
-                        en="choose the reference speaker first",
-                        ru="сначала выберите опорную колонку",
-                    )
-                )
-            aligned = await calibrate_to_reference(
-                speakers,
-                recorder,
-                reference_id=reference_id,
-                config=state.session_config,
-                signal_url=state.signal_url,
-                sign=state.sign,
-                progress=lambda event: progress({"type": "progress", **event}),
-            )
-            state.last_report = aligned
-            if aligned.observed_sign is not None:
-                state.remember_sign(aligned.observed_sign, checked=True)
-            outbox.put_nowait({"type": "reference_report", **describe_reference(aligned)})
-            return
-
-        report = await calibrate(
-            speakers,
-            recorder,
-            config=state.session_config,
-            signal_url=state.signal_url,
-            sign=state.sign,
-            progress=lambda event: progress({"type": "progress", **event}),
-        )
-        state.last_report = report
-        # A run that saw which way the corrections moved has established the
-        # convention as firmly as the dedicated probe would have, and for free.
-        if report.observed_sign is not None:
-            state.remember_sign(report.observed_sign, checked=True)
-        outbox.put_nowait({"type": "report", **describe(report)})
+        # Mutes and grouping go back to how the user left them whatever
+        # happens, and so do the delays if the job does not finish.
+        async with preserving(speakers):
+            await _measure(kind, state, speakers, recorder, outbox, reference_id=reference_id)
     except Exception as error:  # surfaced to the user rather than swallowed
         logger.exception("calibration failed")
         outbox.put_nowait({"type": "error", "message": str(error)})
     finally:
         state.busy = False
+
+
+async def _measure(
+    kind: str,
+    state: AppState,
+    speakers: SpeakerBackend,
+    recorder: BrowserRecorder,
+    outbox: "asyncio.Queue[dict]",
+    *,
+    reference_id: str | None,
+) -> None:
+    progress = outbox.put_nowait
+    if kind == "check":
+        check = await check_alignment(
+            speakers,
+            recorder,
+            config=state.session_config,
+            signal_url=state.signal_url,
+            progress=lambda event: progress({"type": "progress", **event}),
+        )
+        outbox.put_nowait({"type": "check", **describe_check(check)})
+        return
+
+    if kind == "probe_sign":
+        check = await determine_sign(
+            speakers,
+            recorder,
+            config=state.session_config,
+            signal_url=state.signal_url,
+        )
+        state.remember_sign(check.sign, check.conclusive)
+        outbox.put_nowait(
+            {
+                "type": "sign",
+                "sign": check.sign,
+                "conclusive": check.conclusive,
+                "detail": check.detail,
+                "observed_ms": round(check.observed_ms, 1),
+            }
+        )
+        return
+
+    if kind == "calibrate_reference":
+        if not reference_id:
+            raise ValueError(
+                say(
+                    en="choose the reference speaker first",
+                    ru="сначала выберите опорную колонку",
+                )
+            )
+        aligned = await calibrate_to_reference(
+            speakers,
+            recorder,
+            reference_id=reference_id,
+            config=state.session_config,
+            signal_url=state.signal_url,
+            sign=state.sign,
+            progress=lambda event: progress({"type": "progress", **event}),
+        )
+        state.last_report = aligned
+        if aligned.observed_sign is not None:
+            state.remember_sign(aligned.observed_sign, checked=True)
+        outbox.put_nowait({"type": "reference_report", **describe_reference(aligned)})
+        return
+
+    report = await calibrate(
+        speakers,
+        recorder,
+        config=state.session_config,
+        signal_url=state.signal_url,
+        sign=state.sign,
+        progress=lambda event: progress({"type": "progress", **event}),
+    )
+    state.last_report = report
+    # A run that saw which way the corrections moved has established the
+    # convention as firmly as the dedicated probe would have, and for free.
+    if report.observed_sign is not None:
+        state.remember_sign(report.observed_sign, checked=True)
+    outbox.put_nowait({"type": "report", **describe(report)})
 
 
 def describe_check(check: AlignmentCheck) -> dict:

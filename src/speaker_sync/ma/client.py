@@ -25,7 +25,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Any
 
 from speaker_sync.i18n import say
@@ -40,6 +41,10 @@ from speaker_sync.ma.backend import (
 logger = logging.getLogger("speaker_sync.ma")
 
 DEFAULT_CONNECT_TIMEOUT = 30.0
+
+CONFIG_TTL_SECONDS = 10.0
+"""How long a player's settings are reused between reads; see
+:meth:`MusicAssistantBackend._cached_config_entries`."""
 
 # Names the delay setting goes by, most likely first: Music Assistant's own
 # (AirPlay, Squeezelite), Sendspin's, and earlier names. Matched with or
@@ -124,9 +129,17 @@ class MusicAssistantBackend:
     an import error at startup.
     """
 
-    def __init__(self, client: Any, listener: asyncio.Task | None = None) -> None:
+    def __init__(
+        self,
+        client: Any,
+        listener: asyncio.Task | None = None,
+        *,
+        config_ttl: float = CONFIG_TTL_SECONDS,
+    ) -> None:
         self._client = client
         self._listener = listener
+        self._config_ttl = config_ttl
+        self._config_cache: dict[str, tuple[float, list[ConfigEntryView]]] = {}
 
     @classmethod
     async def connect(
@@ -210,7 +223,7 @@ class MusicAssistantBackend:
         """
         players = []
         for player in self._client.players.players:
-            entries, config_error = await self._config_entries(player.player_id)
+            entries, config_error = await self._cached_config_entries(player.player_id)
             delay = find_delay_entry(entries, getattr(player, "active_output_protocol", None))
             players.append(
                 PlayerInfo(
@@ -234,6 +247,8 @@ class MusicAssistantBackend:
                     group_members=tuple(getattr(player, "group_members", ()) or ()),
                     can_group_with=tuple(getattr(player, "can_group_with", ()) or ()),
                     sync_adjust_ms=_current_value(delay),
+                    sync_adjust_stored=delay is not None
+                    and getattr(delay, "value", None) is not None,
                     sync_adjust_key=delay.key if delay is not None else None,
                     delay_protocol=_delay_protocol(player, delay),
                     delay_range_ms=_delay_range(delay),
@@ -242,6 +257,27 @@ class MusicAssistantBackend:
                 )
             )
         return players
+
+    async def _cached_config_entries(
+        self, player_id: str
+    ) -> tuple[list[ConfigEntryView], str | None]:
+        """The entries, re-read at most every ``config_ttl`` seconds.
+
+        A measurement polls ``list_players`` twice a second while it waits for
+        mutes and grouping to take effect, and each poll used to cost one
+        settings request per player. Mute and group state come from the
+        client's live player state; only the settings are cached, and a write
+        through this adapter drops its player's copy at once. Failures are
+        not cached, so a refused read is retried on the next poll.
+        """
+        now = time.monotonic()
+        cached = self._config_cache.get(player_id)
+        if cached is not None and now - cached[0] < self._config_ttl:
+            return cached[1], None
+        entries, error = await self._config_entries(player_id)
+        if error is None:
+            self._config_cache[player_id] = (now, entries)
+        return entries, error
 
     async def _config_entries(self, player_id: str) -> tuple[list[ConfigEntryView], str | None]:
         """The player's config entries, and why they are missing if they are.
@@ -266,7 +302,36 @@ class MusicAssistantBackend:
             return [], str(error) or type(error).__name__
 
         seen = (ConfigEntryView.from_wire(item) for item in raw or ())
-        return [entry for entry in seen if entry is not None], None
+        entries = [entry for entry in seen if entry is not None]
+        return await self._with_stored_values(player_id, entries), None
+
+    async def _with_stored_values(
+        self, player_id: str, entries: list[ConfigEntryView]
+    ) -> list[ConfigEntryView]:
+        """Fill in the values the server has stored for this player.
+
+        ``get_entries`` describes the settings, and on Music Assistant 2.10 it
+        reports every ``value`` as empty: a JBL running a 772 ms Sendspin delay
+        read as 0, so the calibration started from a number that was 772 ms
+        wrong. The stored values come from ``config/players/get``. When that
+        fails the entries are kept as they are — a value they do carry is
+        still better than none.
+        """
+        try:
+            config = await self._client.send_command("config/players/get", player_id=player_id)
+        except Exception as error:  # noqa: BLE001 - fall back to the entries' own values
+            logger.warning("could not read the stored settings of %s: %s", player_id, error)
+            return entries
+
+        stored = config.get("values") if isinstance(config, dict) else None
+        if not isinstance(stored, dict):
+            return entries
+        filled = []
+        for entry in entries:
+            raw = stored.get(entry.key)
+            value = raw.get("value") if isinstance(raw, dict) else raw
+            filled.append(replace(entry, value=value) if value is not None else entry)
+        return filled
 
     def _active_protocol(self, player_id: str) -> str | None:
         try:
@@ -293,7 +358,9 @@ class MusicAssistantBackend:
                     else "its config keys are: " + ", ".join(e.key for e in entries)
                 )
             )
+        self._config_cache.pop(player_id, None)
         await self._client.config.save_player_config(player_id, {delay.key: int(milliseconds)})
+        self._config_cache.pop(player_id, None)
 
     async def set_muted(self, player_id: str, muted: bool) -> None:
         await self._client.players.volume_mute(player_id, bool(muted))
@@ -302,6 +369,9 @@ class MusicAssistantBackend:
         await self._client.players.group_many(
             leader_id, [m for m in member_ids if m != leader_id]
         )
+
+    async def ungroup(self, player_ids: list[str]) -> None:
+        await self._client.players.ungroup_many(list(player_ids))
 
     async def play_url(self, player_id: str, url: str) -> None:
         # Ordinary queue playback, which is what carries the stream to the

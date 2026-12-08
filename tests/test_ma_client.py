@@ -129,7 +129,11 @@ class FakeConfig:
 
 
 class FakeClient:
-    def __init__(self, players, entries=None, refuse_entries=None):
+    def __init__(self, players, entries=None, refuse_entries=None, values_only_in_get=False):
+        # values_only_in_get: how Music Assistant 2.10 really answers —
+        # get_entries describes the settings with every value empty, and the
+        # stored values come only from config/players/get.
+        self.values_only_in_get = values_only_in_get
         self.players = FakePlayers(players)
         self.player_queues = FakeQueues()
         self.config = FakeConfig(entries or {})
@@ -139,18 +143,30 @@ class FakeClient:
 
     async def send_command(self, command, **kwargs):
         self.commands.append((command, kwargs))
+        player_id = kwargs["player_id"]
+        if command == "config/players/get":
+            return {
+                "player_id": player_id,
+                "values": {
+                    entry.key: {"key": entry.key, "value": entry.value}
+                    for entry in self.config.entries.get(player_id, [])
+                    if isinstance(entry, FakeEntry)
+                },
+            }
         if command != "config/players/get_entries":
             raise AssertionError(f"unexpected command {command}")
 
-        player_id = kwargs["player_id"]
         if player_id in self.refuse_entries:
             raise RuntimeError(self.refuse_entries[player_id])
         # Anything that is not a FakeEntry passes through untouched, so a test
         # can post an entry in a shape this app has never seen.
-        return [
+        wire = [
             entry.as_wire() if isinstance(entry, FakeEntry) else entry
             for entry in self.config.entries.get(player_id, [])
         ]
+        if self.values_only_in_get:
+            wire = [{**item, "value": None} if isinstance(item, dict) else item for item in wire]
+        return wire
 
     async def disconnect(self):
         self.disconnected = True
@@ -500,7 +516,9 @@ async def test_the_settings_request_does_not_go_through_the_typed_model(backend)
 
     await adapter.list_players()
 
-    assert [c[0] for c in client.commands] == ["config/players/get_entries"] * 2
+    assert [c[0] for c in client.commands if c[0].endswith("get_entries")] == [
+        "config/players/get_entries"
+    ] * 2
     assert client.commands[0][1]["player_id"] == "esp32"
 
 
@@ -720,3 +738,63 @@ async def test_close_stops_the_listener(monkeypatch):
     await adapter.close()
 
     assert adapter._listener.done()
+
+
+async def test_polling_the_players_does_not_reread_every_setting(backend):
+    """A measurement polls twice a second while mutes take effect; each poll
+    used to cost one settings request per player."""
+    adapter, client = backend
+
+    await adapter.list_players()
+    await adapter.list_players()
+    await adapter.list_players()
+
+    assert [c[0] for c in client.commands] == [
+        "config/players/get_entries",
+        "config/players/get",
+    ] * 2
+
+
+async def test_a_write_is_seen_by_the_next_listing(backend):
+    adapter, client = backend
+    await adapter.list_players()
+
+    await adapter.set_sync_adjust("esp32", 42)
+    players = {p.player_id: p for p in await adapter.list_players()}
+
+    assert players["esp32"].sync_adjust_ms == 42
+
+
+async def test_the_stored_delay_is_read_even_though_the_entries_leave_it_empty():
+    """The live JBL: Music Assistant 2.10 answers get_entries with an empty
+    value, while config/players/get holds the 772 ms it actually runs."""
+    key = "AmxT||protocol||sendspin_static_delay"
+    client = FakeClient(
+        [FakePlayer("jbl", "JBL", output_protocols=(FakeProtocol("sendspin", output_protocol_id="AmxT"),))],
+        entries={"jbl": [delay_entry(key=key, value=772)]},
+        values_only_in_get=True,
+    )
+
+    (player,) = await MusicAssistantBackend(client).list_players()
+
+    assert player.sync_adjust_ms == 772
+    assert player.sync_adjust_stored
+    assert player.delay_sign == -1
+
+
+async def test_a_delay_never_saved_is_reported_as_not_stored():
+    """A setting nobody ever saved reads as its default, 0, and is marked as
+    not stored so it is never "restored" over whatever the speaker runs."""
+    client = FakeClient(
+        [FakePlayer("jbl", "JBL"), FakePlayer("edifier", "Edifier")],
+        entries={
+            "jbl": [delay_entry(value=None)],
+            "edifier": [delay_entry(value=40)],
+        },
+    )
+
+    players = {p.player_id: p for p in await MusicAssistantBackend(client).list_players()}
+
+    assert players["jbl"].sync_adjust_ms == 0
+    assert not players["jbl"].sync_adjust_stored
+    assert players["edifier"].sync_adjust_stored

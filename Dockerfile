@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim-bookworm
 
 # numpy and scipy ship manylinux wheels for the architectures this runs on,
 # so no compiler is needed and the image stays a single thin stage.

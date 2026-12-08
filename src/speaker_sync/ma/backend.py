@@ -92,6 +92,15 @@ class PlayerInfo:
     effect, and "not muted" and "will not say" call for different responses.
     """
     sync_adjust_ms: int = 0
+    sync_adjust_stored: bool = True
+    """Whether the server holds a value for the delay, rather than nothing.
+
+    Music Assistant reports a Sendspin delay that was never saved as empty,
+    and ``sync_adjust_ms`` then falls back to the default, 0. But that setting
+    applies immediately from its slider, so the speaker can be running a delay
+    the server's config does not record. An empty value is therefore "unknown",
+    not "0", and must never be written back as if it were the user's setting.
+    """
     sync_adjust_key: str | None = SYNC_ADJUST_KEY
     """The config key that actually carries the delay on *this* server.
 
@@ -328,6 +337,11 @@ class SelectedSpeakers:
     async def set_group(self, leader_id: str, member_ids: list[str]) -> None:
         await self.inner.set_group(leader_id, member_ids)
 
+    async def ungroup(self, player_ids: list[str]) -> None:
+        ungroup = getattr(self.inner, "ungroup", None)
+        if ungroup is not None:
+            await ungroup(player_ids)
+
     async def play_url(self, player_id: str, url: str) -> None:
         await self.inner.play_url(player_id, url)
 
@@ -348,6 +362,10 @@ class SpeakerBackend(Protocol):
         """Mute or unmute. Must take effect without reloading the player."""
 
     async def set_group(self, leader_id: str, member_ids: list[str]) -> None: ...
+
+    # Optional: ``async def ungroup(self, player_ids: list[str]) -> None``,
+    # used only to put grouping back after a job. A backend without it simply
+    # leaves the measurement's group in place.
 
     async def play_url(self, player_id: str, url: str) -> None: ...
 

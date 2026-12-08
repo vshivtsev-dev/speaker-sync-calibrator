@@ -15,6 +15,7 @@ report and worse sound than before.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -221,18 +222,24 @@ async def measure_once(
     # Both directions are checked, and both matter: a speaker that cannot be
     # muted plays through every other speaker's round, and one that cannot be
     # unmuted never sounds at all.
-    for player_id in player_ids:
-        await backend.set_muted(player_id, True)
-    await confirm_mute(backend, dict.fromkeys(player_ids, True), sleep=sleep)
-
-    opening = rounds[0].player_id
-    await backend.set_muted(opening, False)
-    await confirm_mute(backend, {opening: False}, sleep=sleep)
-
-    await recorder.start(signal)
-    audible: str | None = opening
-
+    #
+    # The muting sits inside the ``try``: a speaker that refuses to mute makes
+    # ``confirm_mute`` raise, and the others must not be left silenced by it.
+    recording_started = False
+    finished = False
     try:
+        for player_id in player_ids:
+            await backend.set_muted(player_id, True)
+        await confirm_mute(backend, dict.fromkeys(player_ids, True), sleep=sleep)
+
+        opening = rounds[0].player_id
+        await backend.set_muted(opening, False)
+        await confirm_mute(backend, {opening: False}, sleep=sleep)
+
+        await recorder.start(signal)
+        recording_started = True
+        audible: str | None = opening
+
         await backend.play_url(leader, _resolve_url(signal_url, signal))
         for index, plan in enumerate(rounds):
             if plan.is_together:
@@ -259,11 +266,24 @@ async def measure_once(
             if index == 0:
                 round_seconds += cfg.settle_seconds
             await sleep(round_seconds)
+        finished = True
     finally:
-        await backend.stop(leader)
-        recording, sample_rate = await recorder.stop()
-        for player_id in player_ids:
-            await backend.set_muted(player_id, False)
+        try:
+            if finished:
+                await backend.stop(leader)
+                recording, sample_rate = await recorder.stop()
+            else:
+                # Already failing: tidy up, but let the original error be the
+                # one reported rather than whatever the clean-up trips over.
+                with contextlib.suppress(Exception):
+                    await backend.stop(leader)
+                if recording_started:
+                    with contextlib.suppress(Exception):
+                        await recorder.stop()
+        finally:
+            for player_id in player_ids:
+                with contextlib.suppress(Exception):
+                    await backend.set_muted(player_id, False)
 
     _report(progress, stage="analyzing")
 

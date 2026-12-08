@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # The add-on and the standalone image both run 3.12.
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev,ma]" ruff==0.17.6
+      - run: ruff check src sim tests
+      - run: pytest -q

@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from speaker_sync.dsp.analysis import RobustEstimate, robust_estimate, samples_to_ms
+from speaker_sync.dsp.analysis import robust_estimate, samples_to_ms
 from speaker_sync.dsp.detect import Arrival
 from speaker_sync.i18n import say
 
