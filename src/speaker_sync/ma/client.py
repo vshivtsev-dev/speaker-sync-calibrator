@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from speaker_sync.i18n import say
@@ -302,7 +302,36 @@ class MusicAssistantBackend:
             return [], str(error) or type(error).__name__
 
         seen = (ConfigEntryView.from_wire(item) for item in raw or ())
-        return [entry for entry in seen if entry is not None], None
+        entries = [entry for entry in seen if entry is not None]
+        return await self._with_stored_values(player_id, entries), None
+
+    async def _with_stored_values(
+        self, player_id: str, entries: list[ConfigEntryView]
+    ) -> list[ConfigEntryView]:
+        """Fill in the values the server has stored for this player.
+
+        ``get_entries`` describes the settings, and on Music Assistant 2.10 it
+        reports every ``value`` as empty: a JBL running a 772 ms Sendspin delay
+        read as 0, so the calibration started from a number that was 772 ms
+        wrong. The stored values come from ``config/players/get``. When that
+        fails the entries are kept as they are — a value they do carry is
+        still better than none.
+        """
+        try:
+            config = await self._client.send_command("config/players/get", player_id=player_id)
+        except Exception as error:  # noqa: BLE001 - fall back to the entries' own values
+            logger.warning("could not read the stored settings of %s: %s", player_id, error)
+            return entries
+
+        stored = config.get("values") if isinstance(config, dict) else None
+        if not isinstance(stored, dict):
+            return entries
+        filled = []
+        for entry in entries:
+            raw = stored.get(entry.key)
+            value = raw.get("value") if isinstance(raw, dict) else raw
+            filled.append(replace(entry, value=value) if value is not None else entry)
+        return filled
 
     def _active_protocol(self, player_id: str) -> str | None:
         try:

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 0.2.3
+- **The delay in force is read correctly.** Music Assistant 2.10 leaves the value out of the settings list, so a JBL running 772 ms read as 0. The stored values are now read separately.
 - **Applying a saved position** now respects each speaker's own delay direction. With a Sendspin speaker it used to write the correction to the wrong speaker, the wrong way.
 - A run that stops half way (phone locked, page closed, a command refused) puts the delays back as they were. After every run, mutes and grouping go back to how you left them. A speaker you had muted stays muted.
 - "Calibrate to the reference" only reports "aligned" when the final position was measured, not just predicted.
